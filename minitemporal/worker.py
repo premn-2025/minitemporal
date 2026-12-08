@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import socket
@@ -11,8 +12,10 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .engine import Engine
+from .engine import NOTIFY_CHANNEL, Engine
+from .hashing import HashRing, in_ranges
 from .models import ClaimedTask
+from .scheduler import DelayScheduler
 
 log = logging.getLogger("minitemporal.worker")
 
@@ -43,6 +46,10 @@ class ActivityContext:
     @property
     def idempotency_key(self) -> str:
         return self.task.idempotency_key
+
+    @property
+    def worker_group(self) -> str | None:
+        return self._worker.group
 
     async def heartbeat(self) -> bool:
         """Optional manual heartbeat (the worker also heartbeats automatically)."""
@@ -85,7 +92,17 @@ class Worker:
         poll_interval: float = 0.2,
         max_poll_interval: float = 2.0,
         reap_interval: float = 5.0,
+        group: str | None = None,
+        group_ttl: float = 10.0,
+        membership_interval: float | None = None,
+        vnodes: int = 128,
+        listen: bool = True,
     ) -> None:
+        """
+        group:  join a consistent-hash worker group; the worker then only claims
+                tasks on its group's arcs of the ring. None = claim anything.
+        listen: use LISTEN/NOTIFY for instant wake-ups (polling remains as a fallback).
+        """
         self.engine = engine
         self.registry = registry
         self.queue = queue
@@ -95,7 +112,20 @@ class Worker:
         self.poll_interval = poll_interval
         self.max_poll_interval = max_poll_interval
         self.reap_interval = reap_interval
+        self.group = group
+        self.group_ttl = group_ttl
+        self.membership_interval = membership_interval or group_ttl / 4
+        self.vnodes = vnodes
+        self.listen = listen
         self._inflight: set[asyncio.Task] = set()
+        self._ranges: list[tuple[int, int]] | None = None  # owned arcs (None = everything)
+        self._ring_members: list[str] = []
+        self._timers: DelayScheduler[None] = DelayScheduler()
+        # _signal interrupts the idle sleep; _woken says "there is probably work now"
+        # (vs. merely "a new, earlier timer exists: recompute the deadline").
+        self._signal = asyncio.Event()
+        self._woken = False
+        self._listen_conn = None
 
     # ----------------------------------------------------------- task execution
 
@@ -177,12 +207,105 @@ class Worker:
             # e.g. DB down while reporting: the lease will expire and the task retried.
             log.exception("error while executing %s/%s", task.run_id, task.step_id)
 
+    # ------------------------------------------------- consistent-hash groups
+
+    @property
+    def owned_ranges(self) -> list[tuple[int, int]] | None:
+        return self._ranges
+
+    async def refresh_membership(self) -> None:
+        """Heartbeat our group, read live groups, and recompute our arcs.
+        Workers may briefly disagree on membership; that only shifts affinity
+        (row locks still prevent double claims), and it converges within a TTL."""
+        await self.engine.group_heartbeat(self.group)
+        members = await self.engine.live_groups(self.group_ttl)
+        if self.group not in members:
+            members = sorted([*members, self.group])
+        if members != self._ring_members:
+            self._ranges = HashRing(members, vnodes=self.vnodes).owned_ranges(self.group)
+            share = sum(hi - lo + 1 for lo, hi in self._ranges) / 2**64
+            log.info("group %s: ring members %s, owning %.1f%% of the ring",
+                     self.group, members, 100 * share)
+            self._ring_members = members
+            self._poke()  # we may own new arcs: look for work now
+
+    # ------------------------------------------------------ LISTEN / NOTIFY
+
+    def _on_notify(self, _conn: Any, _pid: int, _channel: str, payload: str) -> None:
+        try:
+            msg = json.loads(payload)
+            queue, route_hash, delay = msg["q"], int(msg["h"]), float(msg["d"])
+        except (ValueError, KeyError, TypeError):
+            return
+        if queue != self.queue:
+            return
+        if self._ranges is not None and not in_ranges(route_hash, self._ranges):
+            return  # another group's task: don't stampede the database
+        if delay <= 0:
+            self._poke()
+        else:
+            # Relative delay -> local monotonic deadline: no cross-machine clock sync needed.
+            due = asyncio.get_running_loop().time() + delay
+            self._timers.schedule(round(due, 2), due)  # timers within 10 ms coalesce
+            self._signal.set()  # re-arm: the sleeping loop must recompute its deadline
+
+    def _poke(self) -> None:
+        self._woken = True
+        self._signal.set()
+
+    async def _idle(self, idle_wait: float) -> bool:
+        """Sleep until a notification, the earliest heap timer, or the fallback
+        poll deadline. Returns True if there is probably work to claim."""
+        loop = asyncio.get_running_loop()
+        poll_deadline = loop.time() + idle_wait
+        while True:
+            next_due = self._timers.next_due()
+            deadline = poll_deadline if next_due is None else min(poll_deadline, next_due)
+            try:
+                await asyncio.wait_for(self._signal.wait(), timeout=max(0.0, deadline - loop.time()))
+            except TimeoutError:
+                pass
+            self._signal.clear()  # no await between wake-up and clear: nothing is lost
+            if self._woken:
+                return True
+            if self._timers.pop_due(loop.time()):
+                return True
+            if loop.time() >= poll_deadline:
+                return False
+
+    async def _start_listener(self) -> None:
+        conn = await self.engine.pool.acquire()
+        try:
+            await conn.add_listener(NOTIFY_CHANNEL, self._on_notify)
+        except Exception:
+            await self.engine.pool.release(conn)
+            raise
+        self._listen_conn = conn
+        self._poke()  # we may have missed notifications while not listening
+
+    async def _stop_listener(self) -> None:
+        conn, self._listen_conn = self._listen_conn, None
+        if conn is None:
+            return
+        try:
+            if not conn.is_closed():
+                await conn.remove_listener(NOTIFY_CHANNEL, self._on_notify)
+            await self.engine.pool.release(conn)
+        except Exception:
+            log.debug("error releasing listener connection", exc_info=True)
+
+    # ---------------------------------------------------------------- polling
+
     async def poll_once(self) -> int:
         """Claim as many tasks as there is free capacity for and start them."""
         free = self.concurrency - len(self._inflight)
         if free <= 0:
             return 0
-        claimed = await self.engine.claim_tasks(self.worker_id, self.queue, free, self.lease_seconds)
+        if self.group is not None and self._ranges is None:
+            await self.refresh_membership()
+        claimed = await self.engine.claim_tasks(
+            self.worker_id, self.queue, free, self.lease_seconds, ranges=self._ranges
+        )
         for t in claimed:
             self._spawn(t)
         return len(claimed)
@@ -192,20 +315,39 @@ class Worker:
         while self._inflight:
             await asyncio.gather(*list(self._inflight), return_exceptions=True)
 
+    async def _maintenance(self, now: float, due: dict[str, float]) -> None:
+        if now >= due["reap"]:
+            if reaped := await self.engine.reap_expired_leases():
+                log.info("reaped %d expired lease(s)", reaped)
+            due["reap"] = now + self.reap_interval
+        if self.group is not None and now >= due["membership"]:
+            await self.refresh_membership()
+            due["membership"] = now + self.membership_interval
+        listener_down = self._listen_conn is None or self._listen_conn.is_closed()
+        if self.listen and listener_down and now >= due["listen"]:
+            due["listen"] = now + 5.0
+            if self._listen_conn is not None:
+                await self._stop_listener()
+            await self._start_listener()
+
     async def run(self, stop: asyncio.Event | None = None) -> None:
         stop = stop or asyncio.Event()
         loop = asyncio.get_running_loop()
-        next_reap = 0.0
+        due = {"reap": 0.0, "membership": 0.0, "listen": 0.0}
         idle_wait = self.poll_interval
-        log.info("worker %s polling queue %r (activities: %s)",
-                 self.worker_id, self.queue, ", ".join(self.registry.names()))
+        log.info("worker %s on queue %r, group %s (activities: %s)",
+                 self.worker_id, self.queue, self.group, ", ".join(self.registry.names()))
+
+        async def relay_stop() -> None:
+            await stop.wait()
+            self._poke()
+
+        relay = asyncio.create_task(relay_stop())
         try:
             while not stop.is_set():
+                self._woken = False  # anything arriving from here on triggers another pass
                 try:
-                    if loop.time() >= next_reap:
-                        if reaped := await self.engine.reap_expired_leases():
-                            log.info("reaped %d expired lease(s)", reaped)
-                        next_reap = loop.time() + self.reap_interval
+                    await self._maintenance(loop.time(), due)
                     claimed = await self.poll_once()
                 except Exception:
                     log.exception("poll failed; backing off")
@@ -218,13 +360,13 @@ class Worker:
                 if len(self._inflight) >= self.concurrency:
                     await asyncio.wait(self._inflight, return_when=asyncio.FIRST_COMPLETED)
                     continue
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=idle_wait)
-                except TimeoutError:
-                    pass
-                idle_wait = min(idle_wait * 2, self.max_poll_interval)
+
+                woke = await self._idle(idle_wait)
+                idle_wait = self.poll_interval if woke else min(idle_wait * 2, self.max_poll_interval)
         finally:
+            relay.cancel()
             await self.drain()  # graceful shutdown: finish what we leased
+            await self._stop_listener()
             log.info("worker %s stopped", self.worker_id)
 
     def kill(self) -> None:

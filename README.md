@@ -34,6 +34,16 @@ PASS
 - **RBAC.** Roles are viewer, operator and admin. The tenant always comes from the verified token.
 - **Per-tenant token-bucket rate limiting.** Over-limit requests get `429` with `Retry-After`. Logins are also rate-limited, against brute force.
 
+## Features (Phase 3: algorithms)
+
+- **Consistent hashing with virtual nodes.** It partitions queues across worker groups and gives runs affinity to one group. Adding a 5th group moves about 1/5 of the keys, measured in tests. Dead groups are detected by heartbeat TTL, and their arcs fail over.
+- **Heap-based delay scheduler.** It uses lazy cancellation, and wakes workers exactly when a delayed retry becomes due.
+- **`LISTEN/NOTIFY` wake-ups.** They are transactional and arrive in milliseconds, with backoff polling as a fallback.
+
+```bash
+python scripts/chaos_demo.py --workers 4 --groups 2   # kill workers while groups fail over
+```
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, guarantees and roadmap.
 
 ## Quick start

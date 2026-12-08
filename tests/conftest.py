@@ -51,7 +51,7 @@ async def pool(database_url):
     pool = await create_pool(database_url, max_size=20)
     await pool.execute(
         "TRUNCATE dead_letters, workflow_events, tasks, workflow_runs, workflow_definitions,"
-        " refresh_tokens, users, tenants"
+        " refresh_tokens, users, tenants, worker_groups"
     )
     yield pool
     await pool.close()

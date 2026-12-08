@@ -79,7 +79,8 @@ async def _worker(args: argparse.Namespace) -> None:
     await migrate(pool)
     worker = Worker(
         Engine(pool), registry, queue=args.queue, concurrency=args.concurrency,
-        lease_seconds=args.lease_seconds,
+        lease_seconds=args.lease_seconds, group=args.group, listen=not args.no_listen,
+        max_poll_interval=5.0 if not args.no_listen else 2.0,
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -108,6 +109,8 @@ def main(argv: list[str] | None = None) -> None:
     w.add_argument("--queue", default="default")
     w.add_argument("--concurrency", type=int, default=10)
     w.add_argument("--lease-seconds", type=float, default=30.0)
+    w.add_argument("--group", help="consistent-hash worker group to join (default: claim all tasks)")
+    w.add_argument("--no-listen", action="store_true", help="disable LISTEN/NOTIFY wake-ups")
 
     r = sub.add_parser("register")
     r.add_argument("spec", help="module:WORKFLOW (a Workflow or WorkflowSpec)")

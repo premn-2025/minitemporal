@@ -169,7 +169,7 @@ def create_app(
         finally:
             await pool.close()
 
-    app = FastAPI(title="mini-temporal", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="mini-temporal", version="0.3.0", lifespan=lifespan)
     app.state.verifier = verifier or HS256Verifier(
         settings.jwt_secret, issuer=settings.jwt_issuer, audience=settings.jwt_audience
     )

@@ -23,11 +23,14 @@ from minitemporal import Engine
 from minitemporal.db import create_pool, migrate
 
 
-def spawn_worker(lease: float) -> subprocess.Popen:
+def spawn_worker(lease: float, group: str | None = None) -> subprocess.Popen:
+    cmd = [sys.executable, "-m", "minitemporal", "worker",
+           "--activities", "examples.chaos_activities:registry",
+           "--lease-seconds", str(lease), "--concurrency", "8"]
+    if group:
+        cmd += ["--group", group]
     return subprocess.Popen(
-        [sys.executable, "-m", "minitemporal", "worker",
-         "--activities", "examples.chaos_activities:registry",
-         "--lease-seconds", str(lease), "--concurrency", "8"],
+        cmd,
         cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
@@ -44,7 +47,10 @@ async def main(args: argparse.Namespace) -> int:
     run_ids = [(await engine.start_workflow(tenant, "chaos", {"i": i}))[0]["id"] for i in range(args.runs)]
     print(f"started {len(run_ids)} runs x 3 steps for tenant {tenant}")
 
-    workers = [spawn_worker(args.lease) for _ in range(args.workers)]
+    groups = [f"g{i % args.groups}" if args.groups else None for i in range(args.workers)]
+    if args.groups:
+        print(f"worker groups (consistent hashing): {groups}")
+    workers = [spawn_worker(args.lease, g) for g in groups]
     kills = 0
     t0 = time.monotonic()
     try:
@@ -53,7 +59,7 @@ async def main(args: argparse.Namespace) -> int:
             victim = random.randrange(len(workers))
             workers[victim].kill()  # SIGKILL / TerminateProcess: no cleanup, no goodbye
             workers[victim].wait()
-            workers[victim] = spawn_worker(args.lease)
+            workers[victim] = spawn_worker(args.lease, groups[victim])
             kills += 1
             print(f"  t={time.monotonic() - t0:5.1f}s  killed worker #{victim} (total kills: {kills})")
 
@@ -116,4 +122,5 @@ if __name__ == "__main__":
     p.add_argument("--lease", type=float, default=2.0)
     p.add_argument("--chaos-seconds", type=float, default=15.0)
     p.add_argument("--timeout", type=float, default=90.0)
+    p.add_argument("--groups", type=int, default=0, help="spread workers over N hash-ring groups")
     sys.exit(asyncio.run(main(p.parse_args())))

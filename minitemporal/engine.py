@@ -25,6 +25,7 @@ Locking discipline (deadlock freedom)
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 from collections.abc import Callable
@@ -35,10 +36,14 @@ import asyncpg
 
 from .backoff import compute_backoff
 from .dag import RetryPolicy, WorkflowSpec
+from .hashing import hash64
 from .models import ClaimedTask, EventType, RunStatus, TaskStatus
 from .state_machine import check_run, check_task
 
 log = logging.getLogger("minitemporal.engine")
+
+# LISTEN/NOTIFY channel announcing runnable (or soon-runnable) tasks.
+NOTIFY_CHANNEL = "minitemporal_tasks"
 
 
 class NotFound(Exception):
@@ -83,6 +88,16 @@ class Engine:
             run_id, seq, str(type_), step_id, payload or {},
         )
         return seq
+
+    async def _notify(
+        self, conn: asyncpg.Connection, queue: str, route_hash: int, delay: float = 0.0
+    ) -> None:
+        """Wake idle workers. NOTIFY is transactional: it is delivered only if
+        this transaction commits, so workers never wake for a phantom task.
+        It is also not durable (lost if a listener is disconnected), which is
+        why workers keep a slow polling fallback."""
+        payload = json.dumps({"q": queue, "h": route_hash, "d": round(delay, 3)})
+        await conn.execute("SELECT pg_notify($1, $2)", NOTIFY_CHANNEL, payload)
 
     async def _spec(self, conn: asyncpg.Connection, tenant_id: str, name: str, version: int) -> WorkflowSpec:
         key = (tenant_id, name, version)
@@ -133,21 +148,23 @@ class Engine:
             await self._append_event(conn, run_id, EventType.WORKFLOW_COMPLETED)
             return
 
+        route_hash = hash64(str(run_id))  # all steps of a run share an arc -> worker affinity
         for step in spec.ready_steps(set(outputs), existing):
             payload = {"input": run["input"], "deps": {d: outputs[d] for d in step.depends_on}}
             inserted = await conn.fetchval(
                 "INSERT INTO tasks (id, run_id, tenant_id, step_id, activity, queue, status, input,"
-                " max_attempts, retry_policy, timeout_seconds)"
-                " VALUES ($1, $2, $3, $4, $5, $6, 'SCHEDULED', $7, $8, $9, $10)"
+                " max_attempts, retry_policy, timeout_seconds, route_hash)"
+                " VALUES ($1, $2, $3, $4, $5, $6, 'SCHEDULED', $7, $8, $9, $10, $11)"
                 " ON CONFLICT (run_id, step_id) DO NOTHING RETURNING id",
                 uuid4(), run_id, run["tenant_id"], step.id, step.activity, step.queue, payload,
-                step.retry.max_attempts, step.retry.model_dump(), step.timeout_seconds,
+                step.retry.max_attempts, step.retry.model_dump(), step.timeout_seconds, route_hash,
             )
             if inserted is not None:
                 await self._append_event(
                     conn, run_id, EventType.TASK_SCHEDULED, step.id,
                     {"activity": step.activity, "queue": step.queue},
                 )
+                await self._notify(conn, step.queue, route_hash)
 
     async def _handle_failure(
         self,
@@ -193,6 +210,7 @@ class Engine:
                 conn, run_id, EventType.TASK_RETRY_SCHEDULED, task["step_id"],
                 {"next_attempt": attempt + 1, "delay_seconds": round(delay, 3)},
             )
+            await self._notify(conn, task["queue"], task["route_hash"], delay)
             return
 
         check_task(task["status"], TaskStatus.DEAD)
@@ -363,21 +381,37 @@ class Engine:
     # ------------------------------------------------------------ worker API
 
     async def claim_tasks(
-        self, worker_id: str, queue: str, limit: int, lease_seconds: float
+        self,
+        worker_id: str,
+        queue: str,
+        limit: int,
+        lease_seconds: float,
+        *,
+        ranges: list[tuple[int, int]] | None = None,
     ) -> list[ClaimedTask]:
         """Lease up to `limit` runnable tasks. Many workers can call this
         concurrently: SKIP LOCKED makes them partition the work instead of
-        blocking on (or double-claiming) the same rows."""
-        if limit <= 0:
+        blocking on (or double-claiming) the same rows.
+
+        `ranges` restricts the claim to tasks whose route_hash lies in the given
+        inclusive ranges (the caller's arcs of the consistent-hash ring). This is
+        affinity, not a correctness mechanism: overlapping ranges are harmless
+        because the row locks still guarantee a single claimer."""
+        if limit <= 0 or ranges == []:
             return []
+        los = [lo for lo, _ in ranges] if ranges is not None else None
+        his = [hi for _, hi in ranges] if ranges is not None else None
         async with self.pool.acquire() as conn, conn.transaction():
             picked = await conn.fetch(
                 "SELECT t.id FROM tasks t JOIN workflow_runs r ON r.id = t.run_id"
                 " WHERE t.queue=$1 AND t.status='SCHEDULED' AND t.available_at <= now()"
                 "   AND r.status='RUNNING'"
+                "   AND ($3::bigint[] IS NULL OR EXISTS ("
+                "        SELECT 1 FROM unnest($3::bigint[], $4::bigint[]) AS rg(lo, hi)"
+                "        WHERE t.route_hash BETWEEN rg.lo AND rg.hi))"
                 " ORDER BY t.available_at LIMIT $2"
                 " FOR UPDATE OF t, r SKIP LOCKED",
-                queue, limit,
+                queue, limit, los, his,
             )
             if not picked:
                 return []
@@ -494,6 +528,25 @@ class Engine:
                 )
             return len(expired)
 
+    # ------------------------------------------------------------ worker groups
+
+    async def group_heartbeat(self, group: str) -> None:
+        await self.pool.execute(
+            "INSERT INTO worker_groups (name, last_seen) VALUES ($1, now())"
+            " ON CONFLICT (name) DO UPDATE SET last_seen = now()",
+            group,
+        )
+
+    async def live_groups(self, ttl_seconds: float) -> list[str]:
+        """Failure detection by timeout: a group is alive if it heartbeated recently.
+        Uses the database clock, so worker clock skew does not matter."""
+        rows = await self.pool.fetch(
+            "SELECT name FROM worker_groups"
+            " WHERE last_seen > now() - make_interval(secs => $1) ORDER BY name",
+            float(ttl_seconds),
+        )
+        return [r["name"] for r in rows]
+
     # -------------------------------------------------------------- dead letters
 
     async def list_dead_letters(
@@ -532,6 +585,7 @@ class Engine:
                 conn, run["id"], EventType.TASK_REPLAYED, task["step_id"],
                 {"dead_letter_id": dl["id"]},
             )
+            await self._notify(conn, task["queue"], task["route_hash"])
             still_dead = await conn.fetchval(
                 "SELECT count(*) FROM tasks WHERE run_id=$1 AND status='DEAD'", run["id"]
             )

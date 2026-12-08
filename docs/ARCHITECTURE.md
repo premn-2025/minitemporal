@@ -141,12 +141,65 @@ limit were needed.
 Workers connect directly to Postgres and are trusted, internal components. Only the HTTP
 API is exposed to clients.
 
+## Queue partitioning and worker affinity (Phase 3)
+
+**Consistent hashing** (`hashing.py`). Workers can join a named *group*
+(`worker --group g1`). Each group is placed on a 64-bit hash ring at 128 virtual points.
+Every task stores `route_hash = blake2b(run_id)` as a signed `bigint`. A worker claims only
+tasks whose hash falls on its group's arcs, using a range predicate inside the normal
+`SKIP LOCKED` claim query. All steps of a run share a hash, so a run sticks to one group.
+That is useful when a group holds local state for the run, such as a cache, a GPU or
+files on disk.
+
+Measured in `tests/test_algorithms.py` (20k keys):
+
+| change | keys moved | ideal |
+|---|---|---|
+| 2 → 3 groups | 30.4 % | 33.3 % |
+| 4 → 5 groups | 21.9 % | 20.0 % |
+| 8 → 9 groups | 10.6 % | 11.1 % |
+| `hash % 4` → `hash % 5` (no ring) | 80 % | — |
+
+Every moved key goes to the new group, never between existing groups. Virtual nodes cut
+load imbalance across 5 groups from a 95% standard deviation (1 point each) to 8% (128 points each).
+
+**Membership and failure detection.** Each worker upserts its group's `last_seen` every
+`ttl/4`. Every worker builds its ring from the groups seen within the TTL, using database
+time. When a group's workers all die, it drops out of the ring and its clockwise neighbours
+take over its arcs (`test_dead_group_arcs_are_taken_over`).
+
+**Why disagreement is safe.** Workers can briefly see different membership. That only
+changes *preference*: if two groups both think they own an arc, the row locks still give
+each task a single claimer. If no group thinks it owns an arc, those tasks wait at most one
+TTL. Consistent hashing here handles affinity and load spreading. Correctness still comes
+entirely from Postgres. This is queue partitioning inside one database, not sharding across databases.
+
+## Wake-ups: LISTEN/NOTIFY plus a heap timer queue (Phase 3)
+
+Pure polling forces a trade-off between latency and database load. Instead:
+
+* **NOTIFY.** When the engine schedules a task, it runs `pg_notify('minitemporal_tasks',
+  {queue, route_hash, delay})` in the same transaction. Postgres delivers notifications
+  **only on commit**, so workers never wake for a task that was rolled back. Workers filter
+  by queue and by their own arcs (an O(log n) `bisect` over owned ranges), which avoids a
+  thundering herd across groups.
+* **Heap scheduler** (`scheduler.py`). A delayed retry (`delay > 0`) becomes a timer in a
+  binary min-heap keyed by local monotonic deadline. Schedule is O(log n), cancel is O(1)
+  (lazy deletion with tombstones), and peek is amortized O(1). Timers within 10 ms
+  coalesce. The worker sleeps until `min(next notification, heap top, fallback poll)`.
+  The engine sends a *relative* delay, so worker and database clocks don't need to agree.
+* **Fallback polling.** Notifications are not durable: they're lost while a listener is
+  disconnected. So workers still poll with exponential backoff (up to 5 s), reconnect the
+  listener, and do a full poll after reconnecting.
+
+Measured in `tests/test_routing.py`: with fallback polling every 5 s, an idle worker picks
+up a new task in under 1 s through NOTIFY, and a retry with a 0.5 s backoff starts about
+0.5 s after the failure instead of at the next poll.
+
 ## Roadmap
 
 * ~~Phase 2 — Security & multi-tenancy~~ ✓
-* **Phase 3 — Algorithms:** heap-based delay scheduler (in-memory timer wheel for near-term
-  retries, fewer DB polls), consistent hashing to shard queues across worker groups,
-  `LISTEN/NOTIFY` for low-latency wakeups.
+* ~~Phase 3 — Algorithms: consistent hashing, heap delay scheduler, LISTEN/NOTIFY~~ ✓
 * **Phase 4 — Code workflows:** Python `async def` workflows replayed deterministically from the event log.
 * **Phase 5 — Dashboard:** Next.js live view of runs, event timelines, and the DLQ.
 * **Phase 6 — Ops:** Prometheus metrics + Grafana dashboards, k6 load tests, benchmarks.
