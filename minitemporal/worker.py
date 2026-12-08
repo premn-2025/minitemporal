@@ -7,17 +7,30 @@ import json
 import logging
 import os
 import socket
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+import asyncpg
+
+from . import metrics as M
 from .engine import NOTIFY_CHANNEL, Engine
 from .hashing import HashRing, in_ranges
 from .models import ClaimedTask
 from .scheduler import DelayScheduler
 
 log = logging.getLogger("minitemporal.worker")
+
+# Errors after which re-sending the same fenced report is safe and sensible.
+_TRANSIENT_DB_ERRORS = (
+    asyncpg.PostgresConnectionError,
+    asyncpg.TooManyConnectionsError,
+    asyncpg.InterfaceError,
+    OSError,
+    TimeoutError,
+)
 
 ActivityFn = Callable[["ActivityContext", Any], Awaitable[Any]]
 
@@ -71,6 +84,12 @@ class ActivityRegistry:
             return fn
 
         return decorator
+
+    def include(self, other: ActivityRegistry) -> ActivityRegistry:
+        """Merge another registry's activities into this one (names must not clash)."""
+        for name, fn in other._fns.items():
+            self.activity(name)(fn)
+        return self
 
     def get(self, name: str) -> ActivityFn | None:
         return self._fns.get(name)
@@ -140,15 +159,40 @@ class Worker:
             except Exception:  # DB blip: keep trying; fencing protects correctness
                 log.warning("heartbeat failed for %s", task.id, exc_info=True)
 
+    async def _report(self, fn, *args, **kwargs):
+        """Report an outcome, retrying transient DB errors with backoff.
+
+        Retrying is safe because reports are fenced: a retry of a report that
+        actually committed (but whose reply was lost) is rejected as stale, so a
+        transition still happens at most once. Giving up instead would strand
+        the result until the lease expires and force a needless re-execution."""
+        delay = 0.05
+        for attempt in range(1, 7):
+            try:
+                return await fn(*args, **kwargs)
+            except _TRANSIENT_DB_ERRORS:
+                if attempt == 6:
+                    raise
+                log.warning("reporting result failed (attempt %d); retrying in %.2fs", attempt, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2.0)
+
     async def execute(self, task: ClaimedTask) -> None:
+        started = time.perf_counter()
+        outcome = await self._execute(task)
+        M.ACTIVITY_ATTEMPTS.labels(task.activity, outcome).inc()
+        M.ACTIVITY_DURATION.labels(task.activity).observe(time.perf_counter() - started)
+
+    async def _execute(self, task: ClaimedTask) -> str:
+        """Run one attempt and report it. Returns the outcome label for metrics."""
         fn = self.registry.get(task.activity)
         if fn is None:
             # Retryable: a worker that does have this activity may pick it up.
-            await self.engine.fail_task(
+            await self._report(self.engine.fail_task, 
                 task.id, task.lease_token, f"no activity named {task.activity!r} on this worker",
                 error_type="UnknownActivity",
             )
-            return
+            return "unknown_activity"
 
         ctx = ActivityContext(task, self)
         lost = asyncio.Event()
@@ -162,31 +206,36 @@ class Worker:
             if not activity.done():
                 activity.cancel()
                 log.warning("lease lost for %s/%s, abandoning", task.run_id, task.step_id)
-                return
+                return "lease_lost"
             try:
                 result = activity.result()
             except TimeoutError:
-                await self.engine.fail_task(
+                await self._report(self.engine.fail_task, 
                     task.id, task.lease_token,
                     f"activity timed out after {task.timeout_seconds}s", error_type="ActivityTimeout",
                 )
+                return "timeout"
             except NonRetryableError as e:
-                await self.engine.fail_task(
+                await self._report(self.engine.fail_task, 
                     task.id, task.lease_token, str(e) or repr(e),
                     error_type=type(e).__name__, retryable=False,
                 )
+                return "non_retryable"
             except Exception as e:  # noqa: BLE001 - any activity error is a task failure
-                await self.engine.fail_task(
+                await self._report(self.engine.fail_task, 
                     task.id, task.lease_token, str(e) or repr(e), error_type=type(e).__name__
                 )
+                return "failed"
             else:
                 try:
-                    await self.engine.complete_task(task.id, task.lease_token, result)
+                    accepted = await self._report(self.engine.complete_task, task.id, task.lease_token, result)
                 except (TypeError, ValueError) as e:  # result not JSON-serializable
-                    await self.engine.fail_task(
+                    await self._report(self.engine.fail_task, 
                         task.id, task.lease_token, f"unserializable result: {e}",
                         error_type="SerializationError", retryable=False,
                     )
+                    return "non_retryable"
+                return "completed" if accepted else "stale"
         finally:
             heartbeat.cancel()
             lost_waiter.cancel()
@@ -198,7 +247,9 @@ class Worker:
     def _spawn(self, task: ClaimedTask) -> None:
         t = asyncio.create_task(self._safe_execute(task))
         self._inflight.add(t)
+        M.WORKER_INFLIGHT.inc()
         t.add_done_callback(self._inflight.discard)
+        t.add_done_callback(lambda _: M.WORKER_INFLIGHT.dec())
 
     async def _safe_execute(self, task: ClaimedTask) -> None:
         try:
@@ -234,12 +285,14 @@ class Worker:
     def _on_notify(self, _conn: Any, _pid: int, _channel: str, payload: str) -> None:
         try:
             msg = json.loads(payload)
-            queue, route_hash, delay = msg["q"], int(msg["h"]), float(msg["d"])
-        except (ValueError, KeyError, TypeError):
+            queue, route_hash, delay = msg["q"], msg.get("h"), float(msg["d"])
+        except (ValueError, KeyError, TypeError, AttributeError):
             return
         if queue != self.queue:
             return
-        if self._ranges is not None and not in_ranges(route_hash, self._ranges):
+        # h is None when one coalesced wake-up covers tasks on several arcs.
+        mine = route_hash is None or self._ranges is None or in_ranges(int(route_hash), self._ranges)
+        if not mine:
             return  # another group's task: don't stampede the database
         if delay <= 0:
             self._poke()
@@ -304,7 +357,8 @@ class Worker:
         if self.group is not None and self._ranges is None:
             await self.refresh_membership()
         claimed = await self.engine.claim_tasks(
-            self.worker_id, self.queue, free, self.lease_seconds, ranges=self._ranges
+            self.worker_id, self.queue, free, self.lease_seconds, ranges=self._ranges,
+            activities=self.registry.names(),
         )
         for t in claimed:
             self._spawn(t)

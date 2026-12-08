@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  engine:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -19,6 +19,8 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U minitemporal"
           --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      MT_JWT_SECRET: ci-only-secret-0123456789-abcdefghijklmnop
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,4 +31,39 @@ jobs:
       - run: ruff check .
       - run: pytest -q
       - name: chaos test (kill worker processes, verify exactly-once)
-        run: python scripts/chaos_demo.py --runs 30 --workers 3 --chaos-seconds 10 && python scripts/chaos_demo.py --runs 30 --workers 4 --groups 2 --chaos-seconds 10
+        run: |
+          python scripts/chaos_demo.py --runs 30 --workers 3 --chaos-seconds 10
+          python scripts/chaos_demo.py --runs 30 --workers 4 --groups 2 --chaos-seconds 10
+      - name: k6 performance gate (thresholds in k6/load.js)
+        run: |
+          python -m minitemporal create-tenant loadtest --rate 100000 --burst 100000
+          MT_PASSWORD=load-test-password python -m minitemporal create-user --tenant loadtest --username k6 --role admin
+          python -m minitemporal worker --activities examples.registry:registry --concurrency 20 &
+          python -m minitemporal worker --activities examples.registry:registry --concurrency 20 &
+          python -m minitemporal api --port 8000 &
+          for i in $(seq 30); do curl -sf localhost:8000/healthz && break; sleep 1; done
+          docker run --rm --network host -v "$PWD/k6:/scripts" \
+            -e BASE_URL=http://localhost:8000 -e RATE=50 -e DURATION=20s -e READERS=3 \
+            grafana/k6:1.1.0 run /scripts/load.js
+
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose build

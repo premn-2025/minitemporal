@@ -8,7 +8,10 @@ from minitemporal import Engine, Worker, WorkflowSpec
 from minitemporal.config import Settings
 
 TENANT = "t1"
-SETTINGS = Settings(jwt_secret="test-secret-" + "x" * 40, default_rate_per_sec=1000, default_burst=1000)
+SETTINGS = Settings(
+    jwt_secret="test-secret-" + "x" * 40, default_rate_per_sec=1000, default_burst=1000,
+    refresh_reuse_grace=0,  # strict rotation by default; grace is tested explicitly
+)
 PASSWORD = "correct horse battery"
 
 SPEC = {

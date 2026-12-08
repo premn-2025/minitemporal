@@ -10,3 +10,4 @@ dist/
 build/
 node_modules/
 .next/
+k6/results/

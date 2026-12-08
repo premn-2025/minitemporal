@@ -1,0 +1,159 @@
+:root {
+  color-scheme: light;
+  --surface-0: #f6f7f9;
+  --surface-1: #ffffff;
+  --surface-2: #f0f2f5;
+  --border: #e3e6ea;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --accent: #2370cd;
+  --accent-text: #ffffff;
+  --series-1: #257de0; /* completed */
+  --series-2: #ec4647; /* failed */
+  --grid: #e9ebee;
+  /* status palette (always paired with a text label) */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+  --info: #257de0;
+  --neutral: #9a9a9a;
+  --danger-bg: #fdecec;
+  --radius: 8px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface-0: #111111;
+    --surface-1: #191919;
+    --surface-2: #222222;
+    --border: #2e2e2e;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --accent: #338ced;
+    --series-1: #338ced;
+    --series-2: #eb6263;
+    --grid: #2a2a2a;
+    --info: #338ced;
+    --neutral: #7a7a7a;
+    --danger-bg: #3a1c1c;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--surface-0);
+  color: var(--text-primary);
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
+h1 { font-size: 20px; margin: 0 0 16px; }
+h2 { font-size: 15px; margin: 0 0 12px; }
+
+/* --- shell --------------------------------------------------------- */
+.shell { display: grid; grid-template-columns: 210px 1fr; min-height: 100vh; }
+.sidebar {
+  background: var(--surface-1); border-right: 1px solid var(--border);
+  padding: 18px 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.brand { font-weight: 700; font-size: 16px; padding: 0 10px 14px; }
+.nav a {
+  display: block; padding: 7px 10px; border-radius: 6px; color: var(--text-primary);
+}
+.nav a:hover { background: var(--surface-2); text-decoration: none; }
+.nav a.active { background: var(--surface-2); font-weight: 600; }
+.whoami {
+  margin-top: auto; padding: 12px 10px 0; border-top: 1px solid var(--border);
+  color: var(--text-secondary); font-size: 13px;
+}
+.main { padding: 24px 32px; max-width: 1280px; width: 100%; }
+
+/* --- cards, grids, tables -------------------------------------------- */
+.card {
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+}
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; }
+.tile .label { color: var(--text-secondary); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+.tile .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.spacer { flex: 1; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } .shell { grid-template-columns: 1fr; } }
+
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--text-secondary); font-weight: 500; font-size: 12px; }
+tr.clickable { cursor: pointer; }
+.nowrap { white-space: nowrap; }
+tr.clickable:hover td { background: var(--surface-2); }
+.muted { color: var(--text-secondary); }
+.error-text { color: var(--critical); }
+.truncate { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+pre.json {
+  background: var(--surface-2); border-radius: 6px; padding: 10px; margin: 0;
+  max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+}
+
+/* --- controls ------------------------------------------------------ */
+button, .button {
+  font: inherit; border: 1px solid var(--border); background: var(--surface-1);
+  color: var(--text-primary); padding: 6px 12px; border-radius: 6px; cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--surface-2); }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+button.danger { color: var(--critical); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+input, select, textarea {
+  font: inherit; color: var(--text-primary); background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px;
+}
+textarea { font-family: var(--mono); font-size: 12.5px; width: 100%; min-height: 220px; }
+label.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--text-secondary); }
+.tabs { display: flex; gap: 4px; margin-bottom: 12px; flex-wrap: wrap; }
+.tabs button.active { background: var(--surface-2); font-weight: 600; }
+.banner { padding: 10px 12px; border-radius: 6px; background: var(--danger-bg); margin-bottom: 12px; }
+.hint { font-size: 12px; color: var(--text-secondary); }
+
+/* --- status badge: dot + text label (never color alone) -------------- */
+.badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+.dot.good { background: var(--good); }
+.dot.critical { background: var(--critical); }
+.dot.info { background: var(--info); }
+.dot.warning { background: var(--warning); }
+.dot.neutral { background: var(--neutral); }
+.dot.pulse { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .dot.pulse { animation: none; } }
+
+/* --- login ---------------------------------------------------------- */
+.login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
+.login { width: 340px; display: flex; flex-direction: column; gap: 12px; }
+
+/* --- chart ---------------------------------------------------------- */
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart .axis text { fill: var(--text-secondary); font-size: 11px; }
+.chart .gridline { stroke: var(--grid); stroke-width: 1; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 5px; vertical-align: -1px; }
+.tooltip {
+  position: absolute; pointer-events: none; background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12); white-space: nowrap; transform: translate(-50%, -100%);
+}
+
+/* --- DAG ------------------------------------------------------------ */
+.dag svg { display: block; max-width: 100%; height: auto; }
+.dag .edge { fill: none; stroke: var(--neutral); stroke-width: 1.5; }
+.dag .node rect { fill: var(--surface-1); stroke: var(--border); stroke-width: 1.5; }
+.dag .node text { fill: var(--text-primary); font-size: 12px; }
+.dag .node text.sub { fill: var(--text-secondary); font-size: 11px; }

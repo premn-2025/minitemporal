@@ -51,6 +51,8 @@ Transitions are whitelisted in `state_machine.py` and checked before every write
    skip rows others are claiming instead of blocking, so N workers partition the queue.
    The claim sets `status=RUNNING`, increments `attempt`, sets `lease_expires_at`, and
    generates a **new random `lease_token`**.
+   Workers claim only activities they implement, so fleets running different code can share
+   a queue without stealing and failing each other's tasks.
 2. **Heartbeat**: workers extend `lease_expires_at` every `lease/3` seconds.
 3. **Failure detection**: if heartbeats stop (crash, network partition, GC pause), the lease
    expires. Any worker's reaper converts expired leases into a failed attempt → retry.
@@ -178,28 +180,90 @@ entirely from Postgres. This is queue partitioning inside one database, not shar
 
 Pure polling forces a trade-off between latency and database load. Instead:
 
-* **NOTIFY.** When the engine schedules a task, it runs `pg_notify('minitemporal_tasks',
-  {queue, route_hash, delay})` in the same transaction. Postgres delivers notifications
-  **only on commit**, so workers never wake for a task that was rolled back. Workers filter
-  by queue and by their own arcs (an O(log n) `bisect` over owned ranges), which avoids a
-  thundering herd across groups.
+* **NOTIFY, after commit and coalesced** (`engine.Notifier`). While a transaction
+  schedules tasks, it records `{queue, route_hash, delay}` wake-ups. Only if it **commits**
+  are they handed to a per-process notifier. The notifier sends at most one `NOTIFY` per
+  queue per 2 ms window, in a tiny transaction that writes no WAL. Workers never wake for
+  rolled-back work.
+
+  The first version sent `NOTIFY` inside the task transaction. Postgres serializes the
+  commit of every notifying transaction behind one global lock held across the WAL flush,
+  and that capped throughput at about 220 tasks/s. Moving it after commit gave **4.8x**
+  (see [BENCHMARKS.md](BENCHMARKS.md)). Workers filter by queue and by their own arcs (an
+  O(log n) `bisect` over owned ranges). A coalesced wake-up covering several arcs carries
+  no hash, so every group checks.
 * **Heap scheduler** (`scheduler.py`). A delayed retry (`delay > 0`) becomes a timer in a
   binary min-heap keyed by local monotonic deadline. Schedule is O(log n), cancel is O(1)
   (lazy deletion with tombstones), and peek is amortized O(1). Timers within 10 ms
   coalesce. The worker sleeps until `min(next notification, heap top, fallback poll)`.
   The engine sends a *relative* delay, so worker and database clocks don't need to agree.
 * **Fallback polling.** Notifications are not durable: they're lost while a listener is
-  disconnected. So workers still poll with exponential backoff (up to 5 s), reconnect the
+  disconnected, or if a process dies between commit and flush. So workers still poll with exponential backoff (up to 5 s), reconnect the
   listener, and do a full poll after reconnecting.
 
 Measured in `tests/test_routing.py`: with fallback polling every 5 s, an idle worker picks
 up a new task in under 1 s through NOTIFY, and a retry with a 0.5 s backoff starts about
 0.5 s after the failure instead of at the next poll.
 
+## Dashboard (Phase 5)
+
+A Next.js 16 app in plain JavaScript (`dashboard/`). It talks only to its own origin, and
+the Next server proxies `/api/*` to the API. So the refresh cookie is first-party and
+needs no CORS setup.
+
+**Session design**
+
+* `POST /v1/auth/login {use_cookie: true}` returns the **access token in the body**, which
+  the app keeps **in a module variable, never in `localStorage` or `sessionStorage`**. The
+  **refresh token goes in a `Set-Cookie`** with `HttpOnly; SameSite=Strict;
+  Path=/api/v1/auth`. JavaScript, and therefore any XSS, can't read it, and the browser
+  sends it only to the auth endpoints.
+* **Page reload:** the app calls `/refresh`. The cookie proves the session, and a new access
+  token comes back.
+* **CSRF:** cookie-based `/refresh` and `/logout` require an `X-MT-CSRF: 1` header. A
+  cross-site page can't add a custom header without a CORS preflight, which the API never
+  approves. This is defence in depth on top of `SameSite=Strict`.
+* **Refreshes are single-flight.** Concurrent 401s, or React StrictMode's double effects,
+  share one in-flight request. Rotation with reuse detection would otherwise treat the
+  parallel refreshes as token theft.
+* **Several tabs** share one cookie and can still race. The server allows a **10 s reuse
+  grace** for a token that was *rotated* (not revoked), as long as its family is still
+  alive, so logout and theft detection still win. The same idea as Auth0's
+  "reuse interval".
+
+**RBAC end to end.** The UI reads the role from the access token's claims to hide or
+disable controls. Examples: the "Users" nav entry is admin-only, and viewers see "Replay"
+disabled with the role it requires. This is cosmetic: the API enforces every permission
+on its own, and a headless-Chrome check confirmed that viewer, operator and admin each get
+exactly their permitted actions.
+
+**Live data.** Polls run sequentially every 1.5–2 s and pause while the tab is hidden.
+The run page tails the event log incrementally with `?after_seq=`, so each poll returns
+only new events.
+
+## Observability and load testing (Phase 6)
+
+* **Metrics** (`metrics.py`). The API serves `/metrics`, and each worker serves `--metrics-port`.
+  * Histograms: workflow end-to-end time, schedule-to-start, claim transaction time,
+    activity duration, and HTTP latency by route *template* (bounded label cardinality).
+  * Counters: retries, dead letters, lease expirations, fencing rejections, 429s.
+  * Gauges, sampled from the database: queue depth, open DLQ, active runs.
+* **Prometheus** finds worker replicas through Docker DNS (`dns_sd_configs`), so scaling
+  workers needs no config change.
+* **Grafana** dashboards are provisioned from code (`ops/grafana/generate_dashboard.py`).
+* **k6** (`k6/load.js`) applies open-model load: a constant arrival rate of workflow
+  starts, plus dashboard-polling readers. Thresholds enforce p95/p99 latency, error rate
+  and dropped iterations. CI runs a short k6 gate.
+* **Benchmarks and the bottlenecks they exposed** (the NOTIFY commit lock, pool
+  exhaustion, the stats query plan) are written up in [BENCHMARKS.md](BENCHMARKS.md).
+
 ## Roadmap
 
-* ~~Phase 2 — Security & multi-tenancy~~ ✓
-* ~~Phase 3 — Algorithms: consistent hashing, heap delay scheduler, LISTEN/NOTIFY~~ ✓
-* **Phase 4 — Code workflows:** Python `async def` workflows replayed deterministically from the event log.
-* **Phase 5 — Dashboard:** Next.js live view of runs, event timelines, and the DLQ.
-* **Phase 6 — Ops:** Prometheus metrics + Grafana dashboards, k6 load tests, benchmarks.
+* ~~Phase 2: security and multi-tenancy~~ ✓
+* ~~Phase 3: consistent hashing, heap delay scheduler, LISTEN/NOTIFY~~ ✓
+* ~~Phase 5: dashboard~~ ✓
+* ~~Phase 6: metrics, Grafana, k6, benchmarks~~ ✓
+* **Phase 4 (stretch): code workflows.** Python `async def` workflows replayed
+  deterministically from the event log.
+* **Scaling the API:** run several API processes behind a load balancer. That needs
+  Prometheus multiprocess mode, and a shared store if exact global rate limits are required.

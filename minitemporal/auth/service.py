@@ -40,11 +40,17 @@ def _hash_refresh(token: str) -> bytes:
 
 class AuthService:
     def __init__(
-        self, pool: asyncpg.Pool, issuer: AccessTokenIssuer | None = None, *, refresh_ttl_seconds: float = 7 * 24 * 3600
+        self,
+        pool: asyncpg.Pool,
+        issuer: AccessTokenIssuer | None = None,
+        *,
+        refresh_ttl_seconds: float = 7 * 24 * 3600,
+        reuse_grace_seconds: float = 10.0,
     ) -> None:
         self.pool = pool
         self.issuer = issuer
         self.refresh_ttl_seconds = refresh_ttl_seconds
+        self.reuse_grace_seconds = reuse_grace_seconds
 
     # ---------------------------------------------------------- tenants/users
 
@@ -144,12 +150,25 @@ class AuthService:
         async with self.pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
                 "SELECT rt.id AS token_id, rt.family_id, rt.revoked_at, rt.expires_at > now() AS live,"
+                "  (rt.rotated_at > now() - make_interval(secs => $2)) AS in_grace,"
                 " u.* FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id"
                 " WHERE rt.token_hash=$1 FOR UPDATE OF rt",
-                _hash_refresh(refresh_token),
+                _hash_refresh(refresh_token), float(self.reuse_grace_seconds),
             )
             if row is None:
                 raise AuthError("invalid refresh token")
+            if row["revoked_at"] is not None and row["in_grace"] and row["live"] and not row["disabled"]:
+                # Benign race: the token was rotated moments ago (another tab, a
+                # retried request, React StrictMode). Issue a sibling token in the
+                # same family, but only while the family is still alive (not
+                # logged out / revoked), so logout and reuse detection still win.
+                family_alive = await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM refresh_tokens"
+                    " WHERE family_id=$1 AND revoked_at IS NULL)",
+                    row["family_id"],
+                )
+                if family_alive:
+                    return await self._issue_pair(conn, row, family_id=row["family_id"])
             if row["revoked_at"] is not None:
                 # A rotated token was presented again: either the client is
                 # buggy or the token was stolen. Revoke the whole family.
@@ -163,7 +182,8 @@ class AuthService:
                 raise AuthError("invalid refresh token")
             else:
                 await conn.execute(
-                    "UPDATE refresh_tokens SET revoked_at=now() WHERE id=$1", row["token_id"]
+                    "UPDATE refresh_tokens SET revoked_at=now(), rotated_at=now() WHERE id=$1",
+                    row["token_id"],
                 )
                 return await self._issue_pair(conn, row, family_id=row["family_id"])
         # Raised outside the transaction so the family revocation commits.

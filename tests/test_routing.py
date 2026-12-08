@@ -7,6 +7,7 @@ import asyncio
 import time
 from collections import defaultdict
 
+import pytest
 from helpers import TENANT, define, running, wait_for_status
 
 from minitemporal import ActivityRegistry, Worker
@@ -143,3 +144,31 @@ async def test_delayed_retry_is_picked_up_by_heap_timer(engine):
     # Retried right after the 0.5 s backoff, not at the next 5 s poll.
     assert 0.45 <= gap < 1.5, gap
     assert len(w._timers) == 0
+
+
+async def test_wakeups_are_sent_only_after_commit_and_coalesced(engine, pool):
+    received = []
+    conn = await pool.acquire()
+    def on_note(*args):
+        received.append(args[3])
+
+    await conn.add_listener("minitemporal_tasks", on_note)
+    try:
+        # Rolled back: the wake-up must never be sent.
+        with pytest.raises(RuntimeError):
+            async with engine._tx() as tx:
+                await engine._notify(tx, "default", 123)
+                raise RuntimeError("rollback")
+        await engine.notifier.drain()
+        assert received == [] and engine.notifier.sent == 0
+
+        # 40 concurrent starts schedule 40 tasks but need only a handful of NOTIFYs.
+        await define(engine, [{"id": "a", "activity": "x"}])
+        await asyncio.gather(*(engine.start_workflow(TENANT, "wf", {}) for _ in range(40)))
+        await engine.notifier.drain()
+        await asyncio.sleep(0.1)
+        assert 1 <= engine.notifier.sent < 40
+        assert len(received) == engine.notifier.sent
+    finally:
+        await conn.remove_listener("minitemporal_tasks", on_note)
+        await pool.release(conn)

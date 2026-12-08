@@ -96,6 +96,7 @@ async def main(args: argparse.Namespace) -> int:
         " FROM demo_effects WHERE split_part(idempotency_key, ':', 1)::uuid = ANY($1::uuid[])",
         run_ids,
     )
+    await engine.drain()
     await pool.close()
 
     expected = args.runs * 3

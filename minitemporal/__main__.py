@@ -37,7 +37,9 @@ async def _register(ref: str, tenant: str) -> None:
     pool = await create_pool()
     try:
         await migrate(pool)
-        version = await Engine(pool).register_definition(tenant, spec)
+        engine = Engine(pool)
+        version = await engine.register_definition(tenant, spec)
+        await engine.drain()
         print(f"registered {spec.name} v{version} for tenant {tenant!r}")
     finally:
         await pool.close()
@@ -75,7 +77,13 @@ async def _create_user(args: argparse.Namespace) -> None:
 
 async def _worker(args: argparse.Namespace) -> None:
     registry = _load(args.activities)
-    pool = await create_pool(max_size=args.concurrency + 4)
+    if args.metrics_port:
+        from prometheus_client import start_http_server
+
+        start_http_server(args.metrics_port)
+    # Connections are held only for the duration of a transaction (never while an
+    # activity runs), so a small pool serves many concurrent tasks.
+    pool = await create_pool(max_size=min(args.concurrency, 8) + 2)
     await migrate(pool)
     worker = Worker(
         Engine(pool), registry, queue=args.queue, concurrency=args.concurrency,
@@ -92,6 +100,7 @@ async def _worker(args: argparse.Namespace) -> None:
     try:
         await worker.run(stop)
     finally:
+        await worker.engine.drain()
         await pool.close()
 
 
@@ -111,6 +120,7 @@ def main(argv: list[str] | None = None) -> None:
     w.add_argument("--lease-seconds", type=float, default=30.0)
     w.add_argument("--group", help="consistent-hash worker group to join (default: claim all tasks)")
     w.add_argument("--no-listen", action="store_true", help="disable LISTEN/NOTIFY wake-ups")
+    w.add_argument("--metrics-port", type=int, default=0, help="serve Prometheus metrics on this port")
 
     r = sub.add_parser("register")
     r.add_argument("spec", help="module:WORKFLOW (a Workflow or WorkflowSpec)")
@@ -137,7 +147,7 @@ def main(argv: list[str] | None = None) -> None:
 
         from .api import create_app
 
-        uvicorn.run(create_app(), host=args.host, port=args.port)
+        uvicorn.run(create_app(), host=args.host, port=args.port, access_log=False)
     elif args.cmd == "worker":
         try:
             asyncio.run(_worker(args))

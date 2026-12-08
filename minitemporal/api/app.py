@@ -8,6 +8,8 @@ each endpoint requires a permission that the caller's role must grant.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import math
 import time
 from contextlib import asynccontextmanager
@@ -18,8 +20,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
 
+from .. import metrics as M
 from ..auth import (
     AccessTokenIssuer,
     AuthError,
@@ -54,10 +58,13 @@ class LoginRequest(BaseModel):
     tenant: str = Field(pattern=NAME_PATTERN)
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
+    # Browser clients: deliver the refresh token as an httpOnly cookie instead of
+    # in the JSON body, so page JavaScript (and any XSS) can never read it.
+    use_cookie: bool = False
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str = Field(min_length=1, max_length=512)
+    refresh_token: str | None = Field(None, min_length=1, max_length=512)
 
 
 class CreateUserRequest(BaseModel):
@@ -125,7 +132,20 @@ class TenantLimits:
         return limits
 
 
+log = logging.getLogger("minitemporal.api")
+
+
+async def _sample_gauges_forever(engine: Engine, interval: float = 5.0) -> None:
+    while True:
+        try:
+            await engine.sample_gauges()
+        except Exception:
+            log.warning("gauge sampling failed", exc_info=True)
+        await asyncio.sleep(interval)
+
+
 def _too_many(wait: float, what: str) -> HTTPException:
+    M.RATE_LIMITED.labels(what).inc()
     retry_after = "3600" if math.isinf(wait) else str(max(1, math.ceil(wait)))
     return HTTPException(429, f"{what} rate limit exceeded", headers={"Retry-After": retry_after})
 
@@ -153,7 +173,10 @@ def create_app(
 
     def wire(app: FastAPI, eng: Engine) -> None:
         app.state.engine = eng
-        app.state.auth = AuthService(eng.pool, issuer, refresh_ttl_seconds=settings.refresh_token_ttl)
+        app.state.auth = AuthService(
+            eng.pool, issuer, refresh_ttl_seconds=settings.refresh_token_ttl,
+            reuse_grace_seconds=settings.refresh_reuse_grace,
+        )
         app.state.limits = TenantLimits(app.state.auth, settings)
 
     @asynccontextmanager
@@ -161,12 +184,16 @@ def create_app(
         if engine is not None:
             yield
             return
-        pool = await create_pool()
+        pool = await create_pool(max_size=20)
         await migrate(pool)
-        wire(app, Engine(pool))
+        eng = Engine(pool)
+        wire(app, eng)
+        sampler = asyncio.create_task(_sample_gauges_forever(eng))
         try:
             yield
         finally:
+            sampler.cancel()
+            await eng.drain()
             await pool.close()
 
     app = FastAPI(title="mini-temporal", version="0.3.0", lifespan=lifespan)
@@ -181,6 +208,26 @@ def create_app(
             CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=True,
             allow_methods=["*"], allow_headers=["*"],
         )
+
+    @app.middleware("http")
+    async def record_metrics(request: Request, call_next):
+        started = time.perf_counter()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            route = request.scope.get("route")
+            # The path *template* (e.g. /v1/runs/{run_id}) keeps label cardinality bounded.
+            path = getattr(route, "path", "unmatched")
+            M.HTTP_REQUESTS.labels(request.method, path, str(status)).inc()
+            M.HTTP_LATENCY.labels(request.method, path).observe(time.perf_counter() - started)
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics() -> Response:
+        # Internal endpoint: restrict at the network level in production.
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.exception_handler(NotFound)
     async def _not_found(_: Request, exc: NotFound):
@@ -203,22 +250,67 @@ def create_app(
         return {"status": "ok"}
 
     # ------------------------------------------------------------------ auth
+    def set_refresh_cookie(response: Response, token: str) -> None:
+        response.set_cookie(
+            settings.refresh_cookie_name, token,
+            max_age=int(settings.refresh_token_ttl),
+            httponly=True,  # invisible to JavaScript
+            secure=settings.refresh_cookie_secure,
+            samesite="strict",  # never sent on cross-site requests
+            path=settings.refresh_cookie_path,  # only sent to the auth endpoints
+        )
+
+    def cookie_session(pair, response: Response) -> dict[str, Any]:
+        set_refresh_cookie(response, pair.refresh_token)
+        return {"access_token": pair.access_token, "expires_in": pair.expires_in,
+                "token_type": pair.token_type}
+
+    def refresh_token_from(request: Request, body: RefreshRequest | None) -> tuple[str, bool]:
+        """Returns (token, came_from_cookie). Cookie-based calls must carry a custom
+        header: browsers can't add one cross-site without a CORS preflight, which
+        blocks CSRF on top of SameSite=Strict."""
+        if body is not None and body.refresh_token:
+            return body.refresh_token, False
+        token = request.cookies.get(settings.refresh_cookie_name)
+        if not token:
+            raise HTTPException(401, "missing refresh token")
+        if request.headers.get("x-mt-csrf") != "1":
+            raise HTTPException(403, "missing X-MT-CSRF header")
+        return token, True
+
     @app.post("/v1/auth/login")
-    async def login(body: LoginRequest, auth: AuthDep):
+    async def login(body: LoginRequest, response: Response, auth: AuthDep):
         wait = limiter.check(
             f"login:{body.tenant}:{body.username}", settings.login_rate_per_sec, settings.login_burst
         )
         if wait:
             raise _too_many(wait, "login")
-        return await auth.login(body.tenant, body.username, body.password)
+        pair = await auth.login(body.tenant, body.username, body.password)
+        return cookie_session(pair, response) if body.use_cookie else pair
 
     @app.post("/v1/auth/refresh")
-    async def refresh(body: RefreshRequest, auth: AuthDep):
-        return await auth.refresh(body.refresh_token)
+    async def refresh(
+        request: Request, response: Response, auth: AuthDep, body: RefreshRequest | None = None
+    ):
+        token, from_cookie = refresh_token_from(request, body)
+        try:
+            pair = await auth.refresh(token)
+        except AuthError:
+            if from_cookie:
+                response = JSONResponse({"detail": "session expired"}, status_code=401)
+                response.delete_cookie(settings.refresh_cookie_name, path=settings.refresh_cookie_path)
+                return response
+            raise
+        return cookie_session(pair, response) if from_cookie else pair
 
     @app.post("/v1/auth/logout", status_code=204)
-    async def logout(body: RefreshRequest, auth: AuthDep):
-        await auth.logout(body.refresh_token)
+    async def logout(
+        request: Request, response: Response, auth: AuthDep, body: RefreshRequest | None = None
+    ):
+        token, from_cookie = refresh_token_from(request, body)
+        await auth.logout(token)
+        if from_cookie:
+            response.delete_cookie(settings.refresh_cookie_name, path=settings.refresh_cookie_path)
 
     @app.get("/v1/auth/me")
     async def me(principal: Annotated[Principal, Depends(get_principal)]):
@@ -258,6 +350,20 @@ def create_app(
         engine: EngineDep, p: Annotated[Principal, require(Permission.DEFINITIONS_READ)]
     ):
         return await engine.list_definitions(p.tenant_id)
+
+    @app.get("/v1/definitions/{name}/{version}")
+    async def get_definition(
+        name: str, version: int, engine: EngineDep,
+        p: Annotated[Principal, require(Permission.DEFINITIONS_READ)],
+    ):
+        return await engine.get_definition(p.tenant_id, name, version)
+
+    @app.get("/v1/stats")
+    async def stats(
+        engine: EngineDep, p: Annotated[Principal, require(Permission.RUNS_READ)],
+        minutes: Annotated[int, Query(ge=1, le=24 * 60)] = 30,
+    ):
+        return await engine.stats(p.tenant_id, minutes=minutes)
 
     # ------------------------------------------------------------------ runs
     @app.post("/v1/runs", status_code=201)

@@ -372,3 +372,49 @@ async def test_cancel_stops_work_and_fences_running_tasks(engine):
     assert await engine.claim_tasks("w", "default", 10, 30) == []
     assert await engine.complete_task(t.id, t.lease_token, 1) is False
     assert {x["status"] for x in await engine.get_tasks(TENANT, run["id"])} == {"CANCELLED"}
+
+
+async def test_transient_db_error_while_reporting_is_retried_not_reexecuted(engine, monkeypatch):
+    await define(engine, [{"id": "a", "activity": "once", "retry": FAST_RETRY}])
+    reg, calls = ActivityRegistry(), []
+
+    @reg.activity()
+    async def once(ctx, p):
+        calls.append(ctx.attempt)
+        return "done"
+
+    real_complete, failures = engine.complete_task, {"left": 2}
+
+    async def flaky_complete(*args, **kwargs):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise ConnectionResetError("connection to Postgres dropped")
+        return await real_complete(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "complete_task", flaky_complete)
+    run, _ = await engine.start_workflow(TENANT, "wf", {})
+    async with running(fast_worker(engine, reg)):
+        run = await wait_for_status(engine, run["id"])
+    assert run["status"] == "COMPLETED" and calls == [1]  # reported on retry, never re-run
+
+
+async def test_workers_only_claim_activities_they_have(engine):
+    """Two worker fleets with different code share one queue without stealing
+    (and failing) each other's tasks."""
+    await define(engine, [{"id": "a", "activity": "billing", "retry": {"max_attempts": 1}}], name="bill")
+    await define(engine, [{"id": "a", "activity": "email", "retry": {"max_attempts": 1}}], name="mail")
+    billing, email = ActivityRegistry(), ActivityRegistry()
+
+    @billing.activity("billing")
+    async def charge(ctx, p):
+        return "billed"
+
+    @email.activity("email")
+    async def send(ctx, p):
+        return "sent"
+
+    runs = [(await engine.start_workflow(TENANT, wf, {}))[0]["id"] for wf in ("bill", "mail") * 10]
+    async with running(fast_worker(engine, billing), fast_worker(engine, email)):
+        for r in runs:
+            assert (await wait_for_status(engine, r))["status"] == "COMPLETED"
+    assert await engine.list_dead_letters(TENANT) == []

@@ -60,7 +60,9 @@ async def pool(database_url):
 @pytest.fixture
 async def engine(pool) -> Engine:
     # Deterministic jitter so backoff assertions are stable.
-    return Engine(pool, rng=lambda: 1.0)
+    engine = Engine(pool, rng=lambda: 1.0)
+    yield engine
+    await engine.drain()
 
 
 # ------------------------------------------------------------ HTTP fixtures

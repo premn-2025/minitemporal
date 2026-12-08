@@ -94,3 +94,58 @@ async def test_tenant_rate_limit_returns_429_with_retry_after(client, login_as):
     fast = await login_as("admin", tenant="fast")
     await client.post("/v1/definitions", json=SPEC, headers=fast)
     assert (await client.post("/v1/runs", json={"workflow": "greet"}, headers=fast)).status_code == 201
+
+
+async def test_stats_and_definition_lookup(client, engine, H):
+    await client.post("/v1/definitions", json=SPEC, headers=H)
+    run = (await client.post("/v1/runs", json={"workflow": "greet"}, headers=H)).json()
+    await client.post(f"/v1/runs/{run['id']}/cancel", headers=H)
+    await client.post("/v1/runs", json={"workflow": "greet"}, headers=H)
+
+    s = (await client.get("/v1/stats?minutes=5", headers=H)).json()
+    assert s["runs"] == {"RUNNING": 1, "COMPLETED": 0, "FAILED": 0, "CANCELLED": 1}
+    assert s["tasks"] == {"SCHEDULED": 1, "RUNNING": 0}
+    assert s["dlq_open"] == 0
+    assert len(s["per_minute"]) == 5
+
+    d = (await client.get("/v1/definitions/greet/1", headers=H)).json()
+    assert [st["id"] for st in d["spec"]["steps"]] == ["hello", "shout"]
+    assert (await client.get("/v1/definitions/greet/9", headers=H)).status_code == 404
+
+
+async def test_prometheus_metrics(client, engine, H):
+    from prometheus_client import REGISTRY
+
+    def value(name, **labels):
+        return REGISTRY.get_sample_value(name, labels) or 0.0
+
+    started = value("mt_workflows_started_total", workflow="greet")
+    await client.post("/v1/definitions", json=SPEC, headers=H)
+    run_id = (await client.post("/v1/runs", json={"workflow": "greet", "input": {"name": "x"}}, headers=H)).json()["id"]
+    await client.get(f"/v1/runs/{run_id}", headers=H)
+
+    reg = ActivityRegistry()
+
+    @reg.activity()
+    async def hello(ctx, p):
+        return "hi"
+
+    @reg.activity()
+    async def shout(ctx, p):
+        return "HI"
+
+    done_before = value("mt_workflows_finished_total", workflow="greet", status="COMPLETED")
+    async with running(Worker(engine, reg, poll_interval=0.01)):
+        await wait_for_status(engine, run_id)
+    await engine.sample_gauges()
+
+    assert value("mt_workflows_started_total", workflow="greet") == started + 1
+    assert value("mt_workflows_finished_total", workflow="greet", status="COMPLETED") == done_before + 1
+    assert value("mt_activity_attempts_total", activity="shout", outcome="completed") >= 1
+
+    body = (await client.get("/metrics")).text
+    # Routes are recorded as templates, never raw IDs (bounded cardinality).
+    assert 'route="/v1/runs/{run_id}"' in body
+    assert run_id not in body
+    assert "mt_task_schedule_to_start_seconds_bucket" in body
+    assert "mt_dead_letters_open" in body

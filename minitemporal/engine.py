@@ -25,15 +25,19 @@ Locking discipline (deadlock freedom)
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import random
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any
 from uuid import UUID, uuid4
 
 import asyncpg
 
+from . import metrics as M
 from .backoff import compute_backoff
 from .dag import RetryPolicy, WorkflowSpec
 from .hashing import hash64
@@ -44,6 +48,59 @@ log = logging.getLogger("minitemporal.engine")
 
 # LISTEN/NOTIFY channel announcing runnable (or soon-runnable) tasks.
 NOTIFY_CHANNEL = "minitemporal_tasks"
+
+# Wake-ups produced by the transaction currently running in this task.
+_pending_wakeups: ContextVar[list[tuple[str, int, float]] | None] = ContextVar(
+    "mt_pending_wakeups", default=None
+)
+
+
+class Notifier:
+    """Sends worker wake-ups *after* commit, coalesced.
+
+    Why not NOTIFY inside the transaction? Postgres serializes the commit of every
+    transaction that issued NOTIFY behind one global lock, held across the commit's
+    WAL flush. Measured on the dev box: 2295 -> 436 commits/s. Instead each
+    transaction records its wake-ups, and only if it commits are they handed here;
+    at most one NOTIFY per queue is sent per flush window, in a tiny transaction
+    that writes no WAL. A crash between commit and flush loses the wake-up, which
+    the workers' fallback polling covers (as it does for any lost notification).
+    """
+
+    def __init__(self, pool: asyncpg.Pool, window: float = 0.002) -> None:
+        self.pool = pool
+        self.window = window
+        self._pending: dict[tuple, dict[str, Any]] = {}
+        self._task: asyncio.Task | None = None
+        self.sent = 0  # NOTIFY payloads actually sent (tests / diagnostics)
+
+    def submit(self, wakeups: list[tuple[str, int, float]]) -> None:
+        for queue, route_hash, delay in wakeups:
+            key = (queue,) if delay <= 0 else (queue, route_hash, delay)
+            current = self._pending.get(key)
+            if current is None:
+                self._pending[key] = {"q": queue, "h": route_hash, "d": round(delay, 3)}
+            elif current["h"] != route_hash:
+                current["h"] = None  # tasks on several arcs: every group should look
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._flush())
+
+    async def _flush(self) -> None:
+        while self._pending:
+            await asyncio.sleep(self.window)  # gather everything committed meanwhile
+            batch, self._pending = list(self._pending.values()), {}
+            try:
+                await self.pool.execute(
+                    "SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p",
+                    NOTIFY_CHANNEL, [json.dumps(b) for b in batch],
+                )
+                self.sent += len(batch)
+            except Exception:
+                log.warning("failed to send %d wake-up(s)", len(batch), exc_info=True)
+
+    async def drain(self) -> None:
+        if self._task is not None:
+            await self._task
 
 
 class NotFound(Exception):
@@ -64,6 +121,24 @@ class Engine:
         self._rng = rng
         # Definitions are immutable once written, so caching them is always safe.
         self._spec_cache: dict[tuple[str, str, int], WorkflowSpec] = {}
+        self.notifier = Notifier(pool)
+
+    async def drain(self) -> None:
+        """Flush pending worker wake-ups. Call before closing the pool."""
+        await self.notifier.drain()
+
+    @asynccontextmanager
+    async def _tx(self) -> AsyncIterator[asyncpg.Connection]:
+        """A transaction whose worker wake-ups are released only if it commits."""
+        wakeups: list[tuple[str, int, float]] = []
+        token = _pending_wakeups.set(wakeups)
+        try:
+            async with self.pool.acquire() as conn, conn.transaction():
+                yield conn
+        finally:
+            _pending_wakeups.reset(token)
+        if wakeups:  # reached only after a successful commit
+            self.notifier.submit(wakeups)
 
     # ------------------------------------------------------------------ helpers
 
@@ -92,12 +167,14 @@ class Engine:
     async def _notify(
         self, conn: asyncpg.Connection, queue: str, route_hash: int, delay: float = 0.0
     ) -> None:
-        """Wake idle workers. NOTIFY is transactional: it is delivered only if
-        this transaction commits, so workers never wake for a phantom task.
-        It is also not durable (lost if a listener is disconnected), which is
-        why workers keep a slow polling fallback."""
-        payload = json.dumps({"q": queue, "h": route_hash, "d": round(delay, 3)})
-        await conn.execute("SELECT pg_notify($1, $2)", NOTIFY_CHANNEL, payload)
+        """Record a wake-up for idle workers; the Notifier sends it only after the
+        enclosing transaction commits, so workers never wake for a phantom task."""
+        pending = _pending_wakeups.get()
+        if pending is None:  # not inside _tx(): fall back to a transactional NOTIFY
+            payload = json.dumps({"q": queue, "h": route_hash, "d": round(delay, 3)})
+            await conn.execute("SELECT pg_notify($1, $2)", NOTIFY_CHANNEL, payload)
+        else:
+            pending.append((queue, route_hash, delay))
 
     async def _spec(self, conn: asyncpg.Connection, tenant_id: str, name: str, version: int) -> WorkflowSpec:
         key = (tenant_id, name, version)
@@ -146,6 +223,12 @@ class Engine:
             result = {leaf: outputs[leaf] for leaf in spec.leaves()}
             await self._set_run_status(conn, run, RunStatus.COMPLETED, output=result)
             await self._append_event(conn, run_id, EventType.WORKFLOW_COMPLETED)
+            elapsed = await conn.fetchval(
+                "SELECT extract(epoch FROM now() - created_at)::float8 FROM workflow_runs WHERE id=$1",
+                run_id,
+            )
+            M.WORKFLOWS_FINISHED.labels(run["workflow_name"], "COMPLETED").inc()
+            M.WORKFLOW_DURATION.labels(run["workflow_name"]).observe(elapsed)
             return
 
         route_hash = hash64(str(run_id))  # all steps of a run share an arc -> worker affinity
@@ -211,6 +294,7 @@ class Engine:
                 {"next_attempt": attempt + 1, "delay_seconds": round(delay, 3)},
             )
             await self._notify(conn, task["queue"], task["route_hash"], delay)
+            M.TASK_RETRIES.labels(task["activity"]).inc()
             return
 
         check_task(task["status"], TaskStatus.DEAD)
@@ -229,17 +313,19 @@ class Engine:
         await self._append_event(
             conn, run_id, EventType.TASK_DEAD_LETTERED, task["step_id"], {"attempts": attempt}
         )
+        M.DEAD_LETTERS.labels(task["activity"]).inc()
         run = await conn.fetchrow("SELECT * FROM workflow_runs WHERE id=$1", run_id)
         if run["status"] == RunStatus.RUNNING:
             msg = f"step {task['step_id']!r} failed after {attempt} attempt(s): {error}"
             await self._set_run_status(conn, run, RunStatus.FAILED, error=msg)
             await self._append_event(conn, run_id, EventType.WORKFLOW_FAILED, None, {"error": msg})
+            M.WORKFLOWS_FINISHED.labels(run["workflow_name"], "FAILED").inc()
 
     # -------------------------------------------------------------- definitions
 
     async def register_definition(self, tenant_id: str, spec: WorkflowSpec) -> int:
         """Store a new immutable version of a workflow definition."""
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._tx() as conn:
             # Serialize version allocation per (tenant, name).
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext($1))", f"def:{tenant_id}:{spec.name}"
@@ -264,6 +350,73 @@ class Engine:
         )
         return [dict(r) for r in rows]
 
+    async def get_definition(self, tenant_id: str, name: str, version: int) -> dict[str, Any]:
+        row = await self.pool.fetchrow(
+            "SELECT name, version, spec, created_at FROM workflow_definitions"
+            " WHERE tenant_id=$1 AND name=$2 AND version=$3",
+            tenant_id, name, version,
+        )
+        if row is None:
+            raise NotFound(f"workflow {name!r} v{version} not found")
+        return dict(row)
+
+    # ------------------------------------------------------------------- stats
+
+    async def sample_gauges(self) -> None:
+        """Refresh the queue-depth / DLQ / active-run gauges (all tenants)."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT queue, status, count(*) AS n FROM tasks"
+                " WHERE status IN ('SCHEDULED', 'RUNNING') GROUP BY queue, status"
+            )
+            dlq = await conn.fetchval("SELECT count(*) FROM dead_letters WHERE resolved_at IS NULL")
+            active = await conn.fetchval("SELECT count(*) FROM workflow_runs WHERE status='RUNNING'")
+        M.QUEUE_DEPTH.clear()
+        for r in rows:
+            M.QUEUE_DEPTH.labels(r["queue"], r["status"]).set(r["n"])
+        M.DLQ_OPEN.set(dlq)
+        M.RUNS_ACTIVE.set(active)
+
+    async def stats(self, tenant_id: str, *, minutes: int = 30) -> dict[str, Any]:
+        """Dashboard summary: run counts, queue depth, open DLQ, per-minute outcomes."""
+        async with self.pool.acquire() as conn:
+            runs = dict(await conn.fetch(
+                "SELECT status, count(*) FROM workflow_runs WHERE tenant_id=$1 GROUP BY status",
+                tenant_id,
+            ))
+            tasks = dict(await conn.fetch(
+                "SELECT status, count(*) FROM tasks WHERE tenant_id=$1"
+                " AND status IN ('SCHEDULED', 'RUNNING') GROUP BY status",
+                tenant_id,
+            ))
+            dlq_open = await conn.fetchval(
+                "SELECT count(*) FROM dead_letters WHERE tenant_id=$1 AND resolved_at IS NULL",
+                tenant_id,
+            )
+            # Aggregate the window first (index range scan), then left-join onto the
+            # minute series so empty minutes still appear as zeros.
+            series = await conn.fetch(
+                "WITH done AS ("
+                "  SELECT date_trunc('minute', completed_at) AS m,"
+                "         count(*) FILTER (WHERE status='COMPLETED') AS completed,"
+                "         count(*) FILTER (WHERE status='FAILED') AS failed"
+                "  FROM workflow_runs WHERE tenant_id=$1 AND completed_at IS NOT NULL"
+                "   AND completed_at >= date_trunc('minute', now()) - make_interval(mins => $2 - 1)"
+                "  GROUP BY 1)"
+                " SELECT s.m AS minute, coalesce(d.completed, 0) AS completed,"
+                "        coalesce(d.failed, 0) AS failed"
+                " FROM generate_series(date_trunc('minute', now()) - make_interval(mins => $2 - 1),"
+                "                      date_trunc('minute', now()), interval '1 minute') AS s(m)"
+                " LEFT JOIN done d ON d.m = s.m ORDER BY s.m",
+                tenant_id, minutes,
+            )
+        return {
+            "runs": {s: runs.get(s, 0) for s in RunStatus},
+            "tasks": {"SCHEDULED": tasks.get("SCHEDULED", 0), "RUNNING": tasks.get("RUNNING", 0)},
+            "dlq_open": dlq_open,
+            "per_minute": [dict(r) for r in series],
+        }
+
     # -------------------------------------------------------------------- runs
 
     async def start_workflow(
@@ -279,7 +432,7 @@ class Engine:
         calls (client retries, double submits) return the original run."""
         if input is None:
             input = {}  # asyncpg would send Python None as SQL NULL
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._tx() as conn:
             if idempotency_key is not None:
                 existing = await conn.fetchrow(
                     "SELECT * FROM workflow_runs WHERE tenant_id=$1 AND idempotency_key=$2",
@@ -319,6 +472,7 @@ class Engine:
             )
             await self._advance(conn, run_id)
             run = await conn.fetchrow("SELECT * FROM workflow_runs WHERE id=$1", run_id)
+        M.WORKFLOWS_STARTED.labels(workflow_name).inc()
         return dict(run), True
 
     async def get_run(self, tenant_id: str, run_id: UUID) -> dict[str, Any]:
@@ -359,7 +513,7 @@ class Engine:
         return [dict(r) for r in rows]
 
     async def cancel_run(self, tenant_id: str, run_id: UUID) -> dict[str, Any]:
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._tx() as conn:
             run = await self._lock_run(conn, run_id)
             if run["tenant_id"] != tenant_id:
                 raise NotFound(f"run {run_id} not found")
@@ -376,6 +530,7 @@ class Engine:
                 await self._append_event(conn, run_id, EventType.TASK_CANCELLED, r["step_id"])
             await self._set_run_status(conn, run, RunStatus.CANCELLED, error="cancelled by user")
             await self._append_event(conn, run_id, EventType.WORKFLOW_CANCELLED)
+            M.WORKFLOWS_FINISHED.labels(run["workflow_name"], "CANCELLED").inc()
             return dict(await conn.fetchrow("SELECT * FROM workflow_runs WHERE id=$1", run_id))
 
     # ------------------------------------------------------------ worker API
@@ -388,6 +543,7 @@ class Engine:
         lease_seconds: float,
         *,
         ranges: list[tuple[int, int]] | None = None,
+        activities: list[str] | None = None,
     ) -> list[ClaimedTask]:
         """Lease up to `limit` runnable tasks. Many workers can call this
         concurrently: SKIP LOCKED makes them partition the work instead of
@@ -396,12 +552,22 @@ class Engine:
         `ranges` restricts the claim to tasks whose route_hash lies in the given
         inclusive ranges (the caller's arcs of the consistent-hash ring). This is
         affinity, not a correctness mechanism: overlapping ranges are harmless
-        because the row locks still guarantee a single claimer."""
+        because the row locks still guarantee a single claimer.
+
+        `activities` restricts the claim to activities the worker can run, so
+        heterogeneous workers can share a queue without stealing (and failing)
+        each other's tasks."""
         if limit <= 0 or ranges == []:
             return []
         los = [lo for lo, _ in ranges] if ranges is not None else None
         his = [hi for _, hi in ranges] if ranges is not None else None
-        async with self.pool.acquire() as conn, conn.transaction():
+        with M.CLAIM_QUERY.time():
+            return await self._claim(worker_id, queue, limit, lease_seconds, los, his, activities)
+
+    async def _claim(
+        self, worker_id, queue, limit, lease_seconds, los, his, activities
+    ) -> list[ClaimedTask]:
+        async with self._tx() as conn:
             picked = await conn.fetch(
                 "SELECT t.id FROM tasks t JOIN workflow_runs r ON r.id = t.run_id"
                 " WHERE t.queue=$1 AND t.status='SCHEDULED' AND t.available_at <= now()"
@@ -409,9 +575,10 @@ class Engine:
                 "   AND ($3::bigint[] IS NULL OR EXISTS ("
                 "        SELECT 1 FROM unnest($3::bigint[], $4::bigint[]) AS rg(lo, hi)"
                 "        WHERE t.route_hash BETWEEN rg.lo AND rg.hi))"
+                "   AND ($5::text[] IS NULL OR t.activity = ANY($5::text[]))"
                 " ORDER BY t.available_at LIMIT $2"
                 " FOR UPDATE OF t, r SKIP LOCKED",
-                queue, limit, los, his,
+                queue, limit, los, his, activities,
             )
             if not picked:
                 return []
@@ -419,11 +586,14 @@ class Engine:
                 "UPDATE tasks SET status='RUNNING', attempt = attempt + 1, lease_owner=$2,"
                 " lease_token = gen_random_uuid(),"
                 " lease_expires_at = now() + make_interval(secs => $3), updated_at=now()"
-                " WHERE id = ANY($1::uuid[]) RETURNING *",
+                " WHERE id = ANY($1::uuid[])"
+                " RETURNING *, extract(epoch FROM now() - available_at)::float8 AS waited",
                 [r["id"] for r in picked], worker_id, float(lease_seconds),
             )
             claimed = []
+            M.TASKS_CLAIMED.labels(queue).inc(len(rows))
             for t in rows:
+                M.SCHEDULE_TO_START.labels(queue).observe(max(0.0, t["waited"]))
                 await self._append_event(
                     conn, t["run_id"], EventType.TASK_STARTED, t["step_id"],
                     {"attempt": t["attempt"], "worker": worker_id},
@@ -467,10 +637,11 @@ class Engine:
     async def complete_task(self, task_id: UUID, lease_token: UUID, output: Any) -> bool:
         """Record a task result. Returns False if the lease is stale (the result is
         discarded, so the transition still happens exactly once)."""
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._tx() as conn:
             locked = await self._lock_leased_task(conn, task_id, lease_token)
             if locked is None:
                 log.info("rejected stale completion for task %s", task_id)
+                M.STALE_REPORTS.inc()
                 return False
             run, task = locked
             check_task(task["status"], TaskStatus.COMPLETED)
@@ -495,10 +666,11 @@ class Engine:
         error_type: str = "Error",
         retryable: bool = True,
     ) -> bool:
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._tx() as conn:
             locked = await self._lock_leased_task(conn, task_id, lease_token)
             if locked is None:
                 log.info("rejected stale failure report for task %s", task_id)
+                M.STALE_REPORTS.inc()
                 return False
             run, task = locked
             await self._handle_failure(
@@ -510,7 +682,7 @@ class Engine:
     async def reap_expired_leases(self, limit: int = 100) -> int:
         """Failure detector: treat tasks whose lease expired as failed attempts.
         Any worker may run this; SKIP LOCKED makes concurrent reapers cooperate."""
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._tx() as conn:
             expired = await conn.fetch(
                 "SELECT t.id, t.run_id FROM tasks t JOIN workflow_runs r ON r.id = t.run_id"
                 " WHERE t.status='RUNNING' AND t.lease_expires_at < now()"
@@ -518,6 +690,7 @@ class Engine:
                 " FOR UPDATE OF t, r SKIP LOCKED",
                 limit,
             )
+            M.LEASES_EXPIRED.inc(len(expired))
             for e in expired:
                 task = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1", e["id"])
                 await self._handle_failure(
@@ -562,7 +735,7 @@ class Engine:
     async def replay_dead_letter(self, tenant_id: str, dead_letter_id: int) -> dict[str, Any]:
         """Re-run a dead-lettered task with a fresh attempt budget. The run is
         resumed once no dead tasks remain in it."""
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._tx() as conn:
             dl = await conn.fetchrow(
                 "SELECT * FROM dead_letters WHERE id=$1 AND tenant_id=$2", dead_letter_id, tenant_id
             )

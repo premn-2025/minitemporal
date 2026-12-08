@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from dataclasses import replace
 
 import jwt
 import pytest
@@ -215,3 +217,95 @@ async def test_admin_manages_users_only_in_own_tenant(client, login_as):
     r = await client.post("/v1/users", json={"username": "eve", "password": "short", "role": "viewer"},
                           headers=t1_admin)
     assert r.status_code == 422
+
+
+# ------------------------------------------------------ browser (cookie) flow
+
+CSRF = {"X-MT-CSRF": "1"}
+
+
+async def _cookie_login(client, username="alice"):
+    return await client.post("/v1/auth/login", json={
+        "tenant": "t1", "username": username, "password": PASSWORD, "use_cookie": True})
+
+
+async def test_cookie_login_hides_refresh_token_from_javascript(client, alice):
+    r = await _cookie_login(client)
+    assert r.status_code == 200
+    assert "refresh_token" not in r.json() and r.json()["access_token"]
+    cookie = r.headers["set-cookie"].lower()
+    for attr in ("mt_refresh=", "httponly", "samesite=strict", "path=/v1/auth"):
+        assert attr in cookie, cookie
+
+
+async def test_cookie_refresh_requires_csrf_header_and_rotates(client, alice):
+    await _cookie_login(client)
+    old = client.cookies.get("mt_refresh")
+    assert (await client.post("/v1/auth/refresh")).status_code == 403  # no CSRF header
+    r = await client.post("/v1/auth/refresh", headers=CSRF)
+    assert r.status_code == 200 and "refresh_token" not in r.json()
+    assert client.cookies.get("mt_refresh") not in (None, old)
+    me = await client.get("/v1/auth/me", headers={"Authorization": f"Bearer {r.json()['access_token']}"})
+    assert me.json()["username"] == "alice"
+
+
+async def test_cookie_logout_clears_session(client, alice):
+    await _cookie_login(client)
+    old = client.cookies.get("mt_refresh")
+    assert (await client.post("/v1/auth/logout", headers=CSRF)).status_code == 204
+    assert client.cookies.get("mt_refresh") is None
+    client.cookies.set("mt_refresh", old, path="/v1/auth")  # attacker kept a copy
+    assert (await client.post("/v1/auth/refresh", headers=CSRF)).status_code == 401
+
+
+async def test_refresh_without_any_token_is_401(client):
+    assert (await client.post("/v1/auth/refresh", headers=CSRF)).status_code == 401
+
+
+# --------------------------------------------------------- reuse grace period
+
+
+@pytest.fixture
+async def grace_client(engine):
+    import httpx
+
+    from minitemporal.api import create_app
+
+    app = create_app(engine, settings=replace(SETTINGS, refresh_reuse_grace=10))
+    await app.state.auth.create_tenant("t1")
+    await app.state.auth.create_user("t1", "alice", PASSWORD, "operator")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+
+
+async def test_concurrent_refreshes_within_grace_do_not_log_out(grace_client):
+    """Two tabs refresh with the same cookie at the same time: both must succeed."""
+    tokens = (await _login(grace_client, "t1", "alice")).json()
+    body = {"refresh_token": tokens["refresh_token"]}
+    r1, r2 = await asyncio.gather(
+        grace_client.post("/v1/auth/refresh", json=body),
+        grace_client.post("/v1/auth/refresh", json=body),
+    )
+    assert (r1.status_code, r2.status_code) == (200, 200)
+    for r in (r1, r2):  # both resulting sessions keep working
+        nxt = await grace_client.post("/v1/auth/refresh", json={"refresh_token": r.json()["refresh_token"]})
+        assert nxt.status_code == 200
+
+
+async def test_grace_does_not_resurrect_logged_out_family(grace_client):
+    tokens = (await _login(grace_client, "t1", "alice")).json()
+    new = (await grace_client.post("/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})).json()
+    await grace_client.post("/v1/auth/logout", json={"refresh_token": new["refresh_token"]})
+    r = await grace_client.post("/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+    assert r.status_code == 401
+
+
+async def test_reuse_after_grace_still_revokes_family(grace_client, pool):
+    tokens = (await _login(grace_client, "t1", "alice")).json()
+    new = (await grace_client.post("/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})).json()
+    await pool.execute("UPDATE refresh_tokens SET rotated_at = now() - interval '1 minute'"
+                       " WHERE rotated_at IS NOT NULL")
+    r = await grace_client.post("/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+    assert r.status_code == 401 and "reuse" in r.json()["detail"]
+    r = await grace_client.post("/v1/auth/refresh", json={"refresh_token": new["refresh_token"]})
+    assert r.status_code == 401
