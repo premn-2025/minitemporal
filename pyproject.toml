@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minitemporal"
-version = "0.1.0"
+version = "0.2.0"
 description = "A durable workflow engine built from scratch on PostgreSQL"
 requires-python = ">=3.11"
 dependencies = [
     "asyncpg>=0.29",
     "fastapi>=0.110",
     "pydantic>=2.6",
+    "PyJWT>=2.8",
     "uvicorn[standard]>=0.29",
 ]
 

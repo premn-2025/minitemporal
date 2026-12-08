@@ -93,9 +93,57 @@ synchronized clocks. All timestamps come from Postgres `now()`, never worker clo
 Errors listed in `non_retryable_errors`, or raised as `NonRetryableError`, go straight to the DLQ.
 Timeouts are enforced per attempt (`timeout_seconds`).
 
+## Security (Phase 2)
+
+**Authentication.** `POST /v1/auth/login` checks the password and returns:
+
+* an **access token**: an HS256 JWT valid for 15 minutes. It carries `sub`, `tenant`,
+  `role`, `iss`, `aud`, `exp` and `jti`. It is stateless, so every API instance can verify
+  it without a database lookup.
+* a **refresh token**: 256 random bits, opaque and valid for 7 days. Only its SHA-256 hash
+  is stored, so a leaked database contains no usable tokens.
+
+| concern | mitigation |
+|---|---|
+| password storage | `scrypt` (memory-hard), per-user salt, parameters stored in the hash so they can be raised later |
+| blocking the event loop | scrypt is CPU-bound (~50 ms), so it runs in `asyncio.to_thread` |
+| username enumeration | unknown users are checked against a dummy hash, so the timing and the 401 message are identical |
+| brute force | token bucket per (tenant, username): 5 attempts, refilling at 5/minute |
+| `alg=none` / algorithm confusion | the verifier pins `algorithms=["HS256"]` |
+| token misuse | the verifier requires `iss`, `aud`, `exp` and `typ=access` |
+| stolen refresh token | **rotation with reuse detection**: each refresh revokes the old token and issues a new one in the same *family*. Presenting a rotated token revokes the whole family, which logs out both the thief and the victim |
+| revocation | short access-token TTL. Disabling a user revokes all of their refresh tokens. Role changes apply at the next refresh |
+
+**Issuing is separate from verifying.** The API depends only on the `TokenVerifier`
+protocol (`verify(token) -> Principal`). To use Auth0 or Keycloak instead, add a
+JWKS/RS256 verifier that maps that provider's claims to a `Principal`. Nothing else changes.
+
+**Authorization (RBAC).** Roles map to permission sets (`auth/rbac.py`):
+
+| permission | viewer | operator | admin |
+|---|:-:|:-:|:-:|
+| read runs, definitions, DLQ | ✓ | ✓ | ✓ |
+| start/cancel runs, replay DLQ | | ✓ | ✓ |
+| register definitions, manage users | | | ✓ |
+
+The tenant always comes from the verified token, never from the request. Every query is
+scoped by it, and other tenants' resources return 404, not 403, so their existence isn't leaked.
+
+**Per-tenant rate limiting.** Workflow starts pass through a token bucket per tenant
+(`ratelimit.py`). `capacity` bounds bursts and `rate` bounds the sustained throughput.
+Refill is computed lazily from elapsed monotonic time, so each check is O(1) with no
+background timers. Rejected requests get a `429` with a `Retry-After` value computed from
+the bucket's deficit. Limits are stored per tenant (`tenants` table) and cached for 30 s.
+Buckets live in each API process's memory, so with K replicas the effective limit is
+K × rate. A shared store could implement the same `check()` contract if an exact global
+limit were needed.
+
+Workers connect directly to Postgres and are trusted, internal components. Only the HTTP
+API is exposed to clients.
+
 ## Roadmap
 
-* **Phase 2 — Security & multi-tenancy:** JWT auth, RBAC (viewer/operator/admin), per-tenant token-bucket rate limiting.
+* ~~Phase 2 — Security & multi-tenancy~~ ✓
 * **Phase 3 — Algorithms:** heap-based delay scheduler (in-memory timer wheel for near-term
   retries, fewer DB polls), consistent hashing to shard queues across worker groups,
   `LISTEN/NOTIFY` for low-latency wakeups.

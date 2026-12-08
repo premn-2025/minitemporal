@@ -28,6 +28,12 @@ PASS
 - **Idempotency keys.** Workflow starts are deduplicated, even under concurrent races. Activities get a stable key to dedupe their side effects.
 - **Multi-tenant API.** Definitions are versioned, and tenants are isolated.
 
+## Features (Phase 2: security)
+
+- **Self-contained login.** Passwords are hashed with scrypt, access tokens are short-lived JWTs, and refresh tokens rotate with reuse detection.
+- **RBAC.** Roles are viewer, operator and admin. The tenant always comes from the verified token.
+- **Per-tenant token-bucket rate limiting.** Over-limit requests get `429` with `Retry-After`. Logins are also rate-limited, against brute force.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, guarantees and roadmap.
 
 ## Quick start
@@ -37,18 +43,22 @@ docker compose up -d postgres
 python -m venv .venv && .venv/Scripts/activate      # or: source .venv/bin/activate
 pip install -e ".[dev]"
 
-pytest -q                                            # 48 tests (unit + Postgres integration)
+pytest -q                                            # unit + Postgres integration tests
 
-python -m minitemporal register examples.order_workflow:WORKFLOW
+python -m minitemporal create-tenant acme --rate 20 --burst 50
+MT_PASSWORD=change-me-please python -m minitemporal create-user --tenant acme --username admin --role admin
+python -m minitemporal register examples.order_workflow:WORKFLOW --tenant acme
 python -m minitemporal worker --activities examples.order_workflow:registry &
 python -m minitemporal api --port 8000
 ```
 
 ```bash
-curl -X POST localhost:8000/v1/runs -H 'content-type: application/json' \
-     -H 'Idempotency-Key: order-42' \
+TOKEN=$(curl -s -X POST localhost:8000/v1/auth/login -H 'content-type: application/json' \
+  -d '{"tenant": "acme", "username": "admin", "password": "change-me-please"}' | jq -r .access_token)
+curl -X POST localhost:8000/v1/runs -H "Authorization: Bearer $TOKEN" \
+     -H 'content-type: application/json' -H 'Idempotency-Key: order-42' \
      -d '{"workflow": "order", "input": {"order_id": 42, "amount": 999}}'
-curl localhost:8000/v1/runs/<id>/events
+curl -H "Authorization: Bearer $TOKEN" localhost:8000/v1/runs/<id>/events
 ```
 
 Interactive API docs: http://localhost:8000/docs. The whole stack runs with `docker compose up --build`.
@@ -78,6 +88,9 @@ Workflows can also be registered as JSON with `POST /v1/definitions`.
 
 | method | path | |
 |---|---|---|
+| POST | `/v1/auth/login` · `/refresh` · `/logout` | sessions (no token needed) |
+| GET | `/v1/auth/me` | the caller's identity |
+| GET/POST | `/v1/users` · PUT `/v1/users/{id}/disabled` | user management (admin) |
 | POST | `/v1/definitions` | register a new version of a workflow |
 | GET | `/v1/definitions` | latest version of each workflow |
 | POST | `/v1/runs` | start a run (`Idempotency-Key` header or body field) |
@@ -87,4 +100,5 @@ Workflows can also be registered as JSON with `POST /v1/definitions`.
 | GET | `/v1/dlq` | dead letters |
 | POST | `/v1/dlq/{id}/replay` | retry a dead-lettered task and resume its run |
 
-Requests are scoped by the `X-Tenant-ID` header. In Phase 2 this header is replaced by JWT claims.
+Every endpoint except login, refresh and logout needs `Authorization: Bearer <access token>`.
+[ARCHITECTURE.md](docs/ARCHITECTURE.md#security-phase-2) lists which role can call what.

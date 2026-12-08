@@ -20,6 +20,8 @@ services:
     command: ["python", "-m", "minitemporal", "api", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       MT_DATABASE_URL: postgresql://minitemporal:minitemporal@postgres:5432/minitemporal
+      # Override in real deployments: export MT_JWT_SECRET=$(openssl rand -base64 48)
+      MT_JWT_SECRET: ${MT_JWT_SECRET:-dev-only-insecure-secret-change-me-0123456789}
     ports:
       - "8000:8000"
     depends_on:

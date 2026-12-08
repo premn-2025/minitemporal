@@ -5,8 +5,19 @@ import contextlib
 from typing import Any
 
 from minitemporal import Engine, Worker, WorkflowSpec
+from minitemporal.config import Settings
 
 TENANT = "t1"
+SETTINGS = Settings(jwt_secret="test-secret-" + "x" * 40, default_rate_per_sec=1000, default_burst=1000)
+PASSWORD = "correct horse battery"
+
+SPEC = {
+    "name": "greet",
+    "steps": [
+        {"id": "hello", "activity": "hello"},
+        {"id": "shout", "activity": "shout", "depends_on": ["hello"]},
+    ],
+}
 
 
 async def define(engine: Engine, steps: list[dict[str, Any]], name: str = "wf") -> WorkflowSpec:

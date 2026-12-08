@@ -1,21 +1,46 @@
-"""HTTP API. Tenancy comes from the X-Tenant-ID header for now; Phase 2 replaces
-it with JWT claims + RBAC."""
+"""HTTP API.
+
+Auth: `POST /v1/auth/login` returns a short-lived JWT access token and a rotating
+refresh token. Every other endpoint needs `Authorization: Bearer <access>`; the
+tenant is taken from the token's `tenant` claim (never from client input), and
+each endpoint requires a permission that the caller's role must grant.
+"""
 
 from __future__ import annotations
 
+import math
+import time
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, Query, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from ..auth import (
+    AccessTokenIssuer,
+    AuthError,
+    AuthService,
+    HS256Verifier,
+    Permission,
+    Principal,
+    Role,
+    TokenError,
+    TokenVerifier,
+    has_permission,
+)
+from ..config import Settings
 from ..dag import NAME_PATTERN, WorkflowSpec
 from ..db import create_pool, migrate
 from ..engine import Conflict, Engine, NotFound
 from ..models import RunStatus
+from ..ratelimit import RateLimiter
 from ..state_machine import IllegalTransition
+
+# ------------------------------------------------------------------ schemas
 
 
 class StartRunRequest(BaseModel):
@@ -25,21 +50,112 @@ class StartRunRequest(BaseModel):
     idempotency_key: str | None = Field(None, max_length=256)
 
 
+class LoginRequest(BaseModel):
+    tenant: str = Field(pattern=NAME_PATTERN)
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=1, max_length=512)
+
+
+class CreateUserRequest(BaseModel):
+    username: str = Field(pattern=NAME_PATTERN)
+    password: str = Field(min_length=8, max_length=1024)
+    role: Role
+
+
+class SetDisabledRequest(BaseModel):
+    disabled: bool
+
+
+# ------------------------------------------------------------ dependencies
+
+_bearer = HTTPBearer(auto_error=False)
+
+
 def get_engine(request: Request) -> Engine:
     return request.app.state.engine
 
 
-def get_tenant(
-    x_tenant_id: Annotated[str, Header(pattern=NAME_PATTERN)] = "default",
-) -> str:
-    return x_tenant_id
+def get_auth(request: Request) -> AuthService:
+    return request.app.state.auth
+
+
+def get_principal(
+    request: Request,
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+) -> Principal:
+    challenge = {"WWW-Authenticate": "Bearer"}
+    if creds is None:
+        raise HTTPException(401, "missing bearer token", headers=challenge)
+    verifier: TokenVerifier = request.app.state.verifier
+    try:
+        return verifier.verify(creds.credentials)
+    except TokenError:
+        raise HTTPException(401, "invalid or expired token", headers=challenge) from None
+
+
+def require(permission: Permission):
+    def dependency(principal: Annotated[Principal, Depends(get_principal)]) -> Principal:
+        if not has_permission(principal.role, permission):
+            raise HTTPException(403, f"role {principal.role!s} lacks {permission!s}")
+        return principal
+
+    return Depends(dependency)
+
+
+class TenantLimits:
+    """Caches per-tenant limits from the DB for a short TTL."""
+
+    def __init__(self, auth: AuthService, settings: Settings, ttl: float = 30.0) -> None:
+        self._auth, self._settings, self._ttl = auth, settings, ttl
+        self._cache: dict[str, tuple[float, tuple[float, int]]] = {}
+
+    async def get(self, tenant_id: str) -> tuple[float, int]:
+        hit = self._cache.get(tenant_id)
+        now = time.monotonic()
+        if hit and hit[0] > now:
+            return hit[1]
+        limits = await self._auth.tenant_limits(tenant_id) or (
+            self._settings.default_rate_per_sec, self._settings.default_burst
+        )
+        self._cache[tenant_id] = (now + self._ttl, limits)
+        return limits
+
+
+def _too_many(wait: float, what: str) -> HTTPException:
+    retry_after = "3600" if math.isinf(wait) else str(max(1, math.ceil(wait)))
+    return HTTPException(429, f"{what} rate limit exceeded", headers={"Retry-After": retry_after})
 
 
 EngineDep = Annotated[Engine, Depends(get_engine)]
-TenantDep = Annotated[str, Depends(get_tenant)]
+AuthDep = Annotated[AuthService, Depends(get_auth)]
 
 
-def create_app(engine: Engine | None = None) -> FastAPI:
+# -------------------------------------------------------------------- app
+
+
+def create_app(
+    engine: Engine | None = None,
+    *,
+    settings: Settings | None = None,
+    rate_limiter: RateLimiter | None = None,
+    verifier: TokenVerifier | None = None,
+) -> FastAPI:
+    settings = settings or Settings.from_env()
+    issuer = AccessTokenIssuer(
+        settings.jwt_secret, issuer=settings.jwt_issuer, audience=settings.jwt_audience,
+        ttl_seconds=settings.access_token_ttl,
+    )
+    limiter = rate_limiter or RateLimiter()
+
+    def wire(app: FastAPI, eng: Engine) -> None:
+        app.state.engine = eng
+        app.state.auth = AuthService(eng.pool, issuer, refresh_ttl_seconds=settings.refresh_token_ttl)
+        app.state.limits = TenantLimits(app.state.auth, settings)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if engine is not None:
@@ -47,15 +163,24 @@ def create_app(engine: Engine | None = None) -> FastAPI:
             return
         pool = await create_pool()
         await migrate(pool)
-        app.state.engine = Engine(pool)
+        wire(app, Engine(pool))
         try:
             yield
         finally:
             await pool.close()
 
-    app = FastAPI(title="mini-temporal", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="mini-temporal", version="0.2.0", lifespan=lifespan)
+    app.state.verifier = verifier or HS256Verifier(
+        settings.jwt_secret, issuer=settings.jwt_issuer, audience=settings.jwt_audience
+    )
+    app.state.limiter = limiter
     if engine is not None:
-        app.state.engine = engine
+        wire(app, engine)
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=True,
+            allow_methods=["*"], allow_headers=["*"],
+        )
 
     @app.exception_handler(NotFound)
     async def _not_found(_: Request, exc: NotFound):
@@ -66,32 +191,90 @@ def create_app(engine: Engine | None = None) -> FastAPI:
     async def _conflict(_: Request, exc: Exception):
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
+    @app.exception_handler(AuthError)
+    async def _auth_error(_: Request, exc: AuthError):
+        return JSONResponse(
+            {"detail": str(exc)}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
+        )
+
     @app.get("/healthz")
     async def healthz(engine: EngineDep) -> dict[str, str]:
         await engine.pool.fetchval("SELECT 1")
         return {"status": "ok"}
 
-    # ---------------------------------------------------------- definitions
+    # ------------------------------------------------------------------ auth
+    @app.post("/v1/auth/login")
+    async def login(body: LoginRequest, auth: AuthDep):
+        wait = limiter.check(
+            f"login:{body.tenant}:{body.username}", settings.login_rate_per_sec, settings.login_burst
+        )
+        if wait:
+            raise _too_many(wait, "login")
+        return await auth.login(body.tenant, body.username, body.password)
+
+    @app.post("/v1/auth/refresh")
+    async def refresh(body: RefreshRequest, auth: AuthDep):
+        return await auth.refresh(body.refresh_token)
+
+    @app.post("/v1/auth/logout", status_code=204)
+    async def logout(body: RefreshRequest, auth: AuthDep):
+        await auth.logout(body.refresh_token)
+
+    @app.get("/v1/auth/me")
+    async def me(principal: Annotated[Principal, Depends(get_principal)]):
+        return principal
+
+    # ----------------------------------------------------------------- users
+    @app.get("/v1/users")
+    async def list_users(auth: AuthDep, p: Annotated[Principal, require(Permission.USERS_ADMIN)]):
+        return await auth.list_users(p.tenant_id)
+
+    @app.post("/v1/users", status_code=201)
+    async def create_user(
+        body: CreateUserRequest, auth: AuthDep, p: Annotated[Principal, require(Permission.USERS_ADMIN)]
+    ):
+        return await auth.create_user(p.tenant_id, body.username, body.password, body.role)
+
+    @app.put("/v1/users/{user_id}/disabled", status_code=204)
+    async def set_disabled(
+        user_id: UUID, body: SetDisabledRequest, auth: AuthDep,
+        p: Annotated[Principal, require(Permission.USERS_ADMIN)],
+    ):
+        if str(user_id) == p.user_id:
+            raise HTTPException(400, "cannot disable yourself")
+        await auth.set_user_disabled(p.tenant_id, user_id, body.disabled)
+
+    # ----------------------------------------------------------- definitions
     @app.post("/v1/definitions", status_code=201)
-    async def register_definition(spec: WorkflowSpec, engine: EngineDep, tenant: TenantDep):
-        version = await engine.register_definition(tenant, spec)
+    async def register_definition(
+        spec: WorkflowSpec, engine: EngineDep,
+        p: Annotated[Principal, require(Permission.DEFINITIONS_WRITE)],
+    ):
+        version = await engine.register_definition(p.tenant_id, spec)
         return {"name": spec.name, "version": version}
 
     @app.get("/v1/definitions")
-    async def list_definitions(engine: EngineDep, tenant: TenantDep):
-        return await engine.list_definitions(tenant)
+    async def list_definitions(
+        engine: EngineDep, p: Annotated[Principal, require(Permission.DEFINITIONS_READ)]
+    ):
+        return await engine.list_definitions(p.tenant_id)
 
-    # ----------------------------------------------------------------- runs
+    # ------------------------------------------------------------------ runs
     @app.post("/v1/runs", status_code=201)
     async def start_run(
         body: StartRunRequest,
+        request: Request,
         response: Response,
         engine: EngineDep,
-        tenant: TenantDep,
+        p: Annotated[Principal, require(Permission.RUNS_WRITE)],
         idempotency_key: Annotated[str | None, Header(max_length=256)] = None,
     ):
+        rate, burst = await request.app.state.limits.get(p.tenant_id)
+        wait = limiter.check(f"runs:{p.tenant_id}", rate, burst)
+        if wait:
+            raise _too_many(wait, "tenant")
         run, created = await engine.start_workflow(
-            tenant, body.workflow, body.input,
+            p.tenant_id, body.workflow, body.input,
             idempotency_key=body.idempotency_key or idempotency_key,
             version=body.version,
         )
@@ -102,44 +285,45 @@ def create_app(engine: Engine | None = None) -> FastAPI:
     @app.get("/v1/runs")
     async def list_runs(
         engine: EngineDep,
-        tenant: TenantDep,
+        p: Annotated[Principal, require(Permission.RUNS_READ)],
         status: RunStatus | None = None,
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
     ):
         return await engine.list_runs(
-            tenant, status=str(status) if status else None, limit=limit, offset=offset
+            p.tenant_id, status=str(status) if status else None, limit=limit, offset=offset
         )
 
     @app.get("/v1/runs/{run_id}")
-    async def get_run(run_id: UUID, engine: EngineDep, tenant: TenantDep):
-        return await engine.get_run(tenant, run_id)
+    async def get_run(run_id: UUID, engine: EngineDep, p: Annotated[Principal, require(Permission.RUNS_READ)]):
+        return await engine.get_run(p.tenant_id, run_id)
 
     @app.get("/v1/runs/{run_id}/events")
     async def get_events(
-        run_id: UUID, engine: EngineDep, tenant: TenantDep,
+        run_id: UUID, engine: EngineDep, p: Annotated[Principal, require(Permission.RUNS_READ)],
         after_seq: Annotated[int, Query(ge=0)] = 0,
     ):
-        return await engine.get_events(tenant, run_id, after_seq=after_seq)
+        return await engine.get_events(p.tenant_id, run_id, after_seq=after_seq)
 
     @app.get("/v1/runs/{run_id}/tasks")
-    async def get_tasks(run_id: UUID, engine: EngineDep, tenant: TenantDep):
-        return await engine.get_tasks(tenant, run_id)
+    async def get_tasks(run_id: UUID, engine: EngineDep, p: Annotated[Principal, require(Permission.RUNS_READ)]):
+        return await engine.get_tasks(p.tenant_id, run_id)
 
     @app.post("/v1/runs/{run_id}/cancel")
-    async def cancel_run(run_id: UUID, engine: EngineDep, tenant: TenantDep):
-        return await engine.cancel_run(tenant, run_id)
+    async def cancel_run(run_id: UUID, engine: EngineDep, p: Annotated[Principal, require(Permission.RUNS_WRITE)]):
+        return await engine.cancel_run(p.tenant_id, run_id)
 
-    # ------------------------------------------------------- dead letters
+    # ---------------------------------------------------------- dead letters
     @app.get("/v1/dlq")
     async def list_dlq(
-        engine: EngineDep, tenant: TenantDep, include_resolved: bool = False,
+        engine: EngineDep, p: Annotated[Principal, require(Permission.DLQ_READ)],
+        include_resolved: bool = False,
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
     ):
-        return await engine.list_dead_letters(tenant, include_resolved=include_resolved, limit=limit)
+        return await engine.list_dead_letters(p.tenant_id, include_resolved=include_resolved, limit=limit)
 
     @app.post("/v1/dlq/{dead_letter_id}/replay")
-    async def replay(dead_letter_id: int, engine: EngineDep, tenant: TenantDep):
-        return await engine.replay_dead_letter(tenant, dead_letter_id)
+    async def replay(dead_letter_id: int, engine: EngineDep, p: Annotated[Principal, require(Permission.DLQ_WRITE)]):
+        return await engine.replay_dead_letter(p.tenant_id, dead_letter_id)
 
     return app

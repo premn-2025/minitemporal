@@ -43,6 +43,36 @@ async def _register(ref: str, tenant: str) -> None:
         await pool.close()
 
 
+async def _create_tenant(args: argparse.Namespace) -> None:
+    from .auth import AuthService
+
+    pool = await create_pool()
+    try:
+        await migrate(pool)
+        auth = AuthService(pool)
+        await auth.create_tenant(args.id, args.name, rate_per_sec=args.rate, burst=args.burst)
+        print(f"created tenant {args.id!r} (rate {args.rate}/s, burst {args.burst})")
+    finally:
+        await pool.close()
+
+
+async def _create_user(args: argparse.Namespace) -> None:
+    import getpass
+    import os
+
+    from .auth import AuthService
+
+    password = os.environ.get("MT_PASSWORD") or getpass.getpass(f"password for {args.username}: ")
+    pool = await create_pool()
+    try:
+        await migrate(pool)
+        auth = AuthService(pool)
+        user = await auth.create_user(args.tenant, args.username, password, args.role)
+        print(f"created {user['role']} {user['username']!r} in tenant {args.tenant!r}")
+    finally:
+        await pool.close()
+
+
 async def _worker(args: argparse.Namespace) -> None:
     registry = _load(args.activities)
     pool = await create_pool(max_size=args.concurrency + 4)
@@ -83,6 +113,17 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("spec", help="module:WORKFLOW (a Workflow or WorkflowSpec)")
     r.add_argument("--tenant", default="default")
 
+    t = sub.add_parser("create-tenant")
+    t.add_argument("id")
+    t.add_argument("--name")
+    t.add_argument("--rate", type=float, default=10.0, help="workflow starts per second")
+    t.add_argument("--burst", type=int, default=20)
+
+    u = sub.add_parser("create-user", help="password from $MT_PASSWORD or prompt")
+    u.add_argument("--tenant", required=True)
+    u.add_argument("--username", required=True)
+    u.add_argument("--role", choices=["admin", "operator", "viewer"], default="viewer")
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -101,6 +142,10 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(0)
     elif args.cmd == "register":
         asyncio.run(_register(args.spec, args.tenant))
+    elif args.cmd == "create-tenant":
+        asyncio.run(_create_tenant(args))
+    elif args.cmd == "create-user":
+        asyncio.run(_create_user(args))
 
 
 if __name__ == "__main__":

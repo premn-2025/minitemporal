@@ -1,10 +1,15 @@
 """Pure unit tests: no database."""
 
+import math
+
 import pytest
 from pydantic import ValidationError
 
+from minitemporal.auth import Permission, Role, has_permission
+from minitemporal.auth.passwords import hash_password, verify_password
 from minitemporal.backoff import compute_backoff
 from minitemporal.dag import Workflow, WorkflowSpec
+from minitemporal.ratelimit import RateLimiter, TokenBucket
 from minitemporal.state_machine import IllegalTransition, check_run, check_task
 
 # ------------------------------------------------------------------ backoff
@@ -111,3 +116,90 @@ def test_invalid_specs_rejected(steps, msg):
 def test_unknown_fields_rejected():
     with pytest.raises(ValidationError):
         WorkflowSpec.model_validate({"name": "w", "steps": [{"id": "a", "activity": "x", "oops": 1}]})
+
+
+# -------------------------------------------------------------- token bucket
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_bucket_allows_burst_then_throttles():
+    b = TokenBucket(rate=2, capacity=3, now=0)
+    assert [b.try_acquire(0) for _ in range(3)] == [0, 0, 0]
+    assert b.try_acquire(0) == pytest.approx(0.5)  # 1 token at 2/s
+
+
+def test_bucket_refills_over_time_up_to_capacity():
+    b = TokenBucket(rate=2, capacity=3, now=0)
+    for _ in range(3):
+        b.try_acquire(0)
+    assert b.try_acquire(0.5) == 0  # refilled one token
+    assert b.try_acquire(0.5) > 0
+    b.try_acquire(100)  # long idle: refills only to capacity
+    assert b.tokens == pytest.approx(2)
+
+
+def test_bucket_long_run_rate_is_bounded():
+    clock, allowed = 0.0, 0
+    b = TokenBucket(rate=10, capacity=5, now=0)
+    for _ in range(10_000):  # hammer it for 10 simulated seconds
+        clock += 0.001
+        allowed += b.try_acquire(clock) == 0
+    assert allowed == pytest.approx(5 + 10 * 10, abs=1)  # burst + rate * time
+
+
+def test_bucket_zero_rate_never_refills():
+    b = TokenBucket(rate=0, capacity=1, now=0)
+    assert b.try_acquire(0) == 0
+    assert math.isinf(b.try_acquire(1000))
+
+
+def test_rate_limiter_isolates_keys_and_evicts_lru():
+    clock = FakeClock()
+    rl = RateLimiter(clock=clock, max_keys=2)
+    assert rl.check("a", 1, 1) == 0
+    assert rl.check("a", 1, 1) > 0
+    assert rl.check("b", 1, 1) == 0  # independent bucket
+    rl.check("c", 1, 1)  # evicts "a" (least recently used)
+    assert rl.check("a", 1, 1) == 0  # fresh bucket
+
+
+def test_rate_limiter_applies_new_limits():
+    clock = FakeClock()
+    rl = RateLimiter(clock=clock)
+    for _ in range(5):
+        rl.check("t", 1, 5)
+    assert rl.check("t", 1, 5) > 0
+    clock.t = 10
+    assert rl.check("t", 1, 2) == 0  # capacity lowered to 2: tokens clamped
+    assert rl.check("t", 1, 2) == 0
+    assert rl.check("t", 1, 2) > 0
+
+
+# ------------------------------------------------------------ passwords/RBAC
+
+
+def test_password_hashing():
+    h = hash_password("hunter2hunter2")
+    assert h.startswith("scrypt$") and "hunter2" not in h
+    assert verify_password("hunter2hunter2", h)
+    assert not verify_password("hunter3hunter3", h)
+    assert hash_password("same") != hash_password("same")  # salted
+    assert not verify_password("x", "not-a-hash")
+    assert not verify_password("x", "bcrypt$1$2$3$4$5")
+
+
+def test_roles_are_strictly_ordered():
+    for p in Permission:
+        if has_permission(Role.VIEWER, p):
+            assert has_permission(Role.OPERATOR, p)
+        if has_permission(Role.OPERATOR, p):
+            assert has_permission(Role.ADMIN, p)
+    assert not has_permission(Role.VIEWER, Permission.RUNS_WRITE)
+    assert not has_permission(Role.OPERATOR, Permission.USERS_ADMIN)
