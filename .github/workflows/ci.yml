@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: minitemporal
+          POSTGRES_PASSWORD: minitemporal
+          POSTGRES_DB: minitemporal
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U minitemporal"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: pytest -q
+      - name: chaos test (kill worker processes, verify exactly-once)
+        run: python scripts/chaos_demo.py --runs 30 --workers 3 --chaos-seconds 10

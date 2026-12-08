@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: minitemporal
+      POSTGRES_PASSWORD: minitemporal
+      POSTGRES_DB: minitemporal
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U minitemporal"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  api:
+    build: .
+    command: ["python", "-m", "minitemporal", "api", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      MT_DATABASE_URL: postgresql://minitemporal:minitemporal@postgres:5432/minitemporal
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["python", "-m", "minitemporal", "worker", "--activities", "examples.order_workflow:registry"]
+    environment:
+      MT_DATABASE_URL: postgresql://minitemporal:minitemporal@postgres:5432/minitemporal
+    depends_on:
+      - api
+    deploy:
+      replicas: 2
+
+volumes:
+  pgdata:
